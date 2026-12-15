@@ -217,3 +217,16 @@ receipt evidence for a controlled handover, hardware validation, independent
 review of security and privacy, license compliance for the intended
 audience, fresh upstream checks and explicit owner authorization. No upstream
 PR was opened. The public release covers source and review materials only.
+
+## Supplemental independent hardening review — 2026-12-15
+
+The existing source patch and release integrity pins are unchanged. The new
+supplemental patch stages corrections for SPL-002/003/008 and a candidate for
+SPL-006 on top of the exact reviewed tree. Tests target the actual patched
+modules. Earlier isolated versions of these checks passed 10 state and 18
+ledger/adapter tests with test doubles; this revised integrated patch has
+not yet completed CI. Do not equate the earlier results with this revision.
+Full upstream regressions, error propagation through ledger callers, distributed
+writer coordination, crash-consistent finalization, endpoint and handover
+races, migration/downgrade and hardware validation remain open. No new release
+or production use is authorized. The review workflow now covers review branches.

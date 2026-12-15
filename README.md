@@ -66,3 +66,30 @@ The original review tag was tested privately. Its source link now points
 to the public review snapshot. Verify access to the complete Corresponding
 Source for every remote user before permitting network use. No upstream
 submission or production deployment has been made.
+
+## Supplemental hardening review branch
+
+This branch keeps the original release patch and its exact integrity pins unchanged.
+After applying the original patch with `review.py`, apply the follow-up only to
+that disposable checkout:
+
+```sh
+git -C ../upstream-review apply --index --check "$PWD/patches/hardening-review.patch"
+git -C ../upstream-review apply --index "$PWD/patches/hardening-review.patch"
+```
+
+The follow-up contains versioned accounting records, strict JSON and quantity
+validation, explicit legacy migration, ledger validation and firmware type
+checks. It is an integration candidate, not an accepted release. To use the
+original reverse helper, first reverse the supplemental patch in the same
+staged checkout. Never apply to production or live inventory.
+
+## Related projects
+
+- [Spooler V2](https://github.com/spooler-v2/spooler-v2) — pinned AGPL upstream.
+- [Spoolman](https://github.com/Donkie/Spoolman) — external inventory service.
+- [Moonraker](https://github.com/Arksine/moonraker) and [Klipper](https://github.com/Klipper3d/klipper) — HTTP API and firmware ecosystem.
+- [CC2 Community Firmware / CC2 Control](https://github.com/Neme77/centauri-carbon-2-community) — independent accounting writer.
+- [ELEGOO Link](https://github.com/elegooofficial/elegoo-link) and [ELEGOO Slicer](https://github.com/elegooofficial/ElegooSlicer) — protocol and slicer context, not additional dependencies.
+
+These references do not imply endorsement or proven integration.

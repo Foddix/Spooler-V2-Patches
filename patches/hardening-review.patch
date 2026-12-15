@@ -1,0 +1,1219 @@
+diff --git a/printaccount.py b/printaccount.py
+--- a/printaccount.py
++++ b/printaccount.py
+@@ -1,193 +1,277 @@
+ """
+ Filament bookkeeping for ONE running print.
+ 
+ The printer reports a running total of extruded filament for the print. This
+ object turns that into "how much came off which spool" and survives three
+ things that used to lose or double-count filament:
+ 
+ * a printer counter that resets or goes backwards mid-print (the segments are
+   added up instead of being read as negative use),
+ * a spool/slot change mid-print (usage is attributed to the spool that was
+   feeding at the time),
+ * Spooler restarting mid-print (the state is saved to disk and picked up again).
+ 
+ Pure logic plus a tiny state file; nothing here talks to a printer or Spoolman.
+ """
+ 
+ import json
++import math
+ import threading
+ import uuid
+ 
+ import persistence
+ from printer_options import accounting_owner as validate_owner
+ 
+ # A counter reset starts again from (near) zero: the figure falls below half of
+ # what it was, and by more than NOISE_MM. A smaller drop is an estimate being
+ # corrected (CC2's figure is computed from the time left, which the printer
+ # revises), not a new segment, so the higher figure is kept (#61, #62).
+ NOISE_MM = 5.0
+ RESET_FRACTION = 0.5
+ 
+ _lock = threading.Lock()
+ 
+ 
++# Persist a versioned ownership record; only complete legacy records migrate.
++_STATE_VERSION = 1
++_LEGACY_FIELDS = frozenset({
++    "print_id", "job_id", "owner", "current_spool", "start_spool", "filename",
++    "started_at", "carry_mm", "last_raw_mm", "snapshot_mm", "resets", "per_spool",
++})
++
++
++def _unique_pairs(pairs):
++    result = {}
++    for key, value in pairs:
++        if key in result:
++            raise ValueError("Duplicate active accounting key")
++        result[key] = value
++    return result
++
++
++def _reject_constant(_value):
++    raise ValueError("Non-finite accounting number")
++
++
++def _nonnegative(value):
++    if type(value) not in (int, float):
++        raise ValueError("Invalid accounting number")
++    number = float(value)
++    if not math.isfinite(number) or number < 0:
++        raise ValueError("Invalid accounting number")
++    return number
++
++
++def _spool_id(value):
++    if value is None or (type(value) is int and value >= 0) or (isinstance(value, str) and value.strip()):
++        return value
++    raise ValueError("Invalid spool identity")
++
++
++def _validated_record(d):
++    if not isinstance(d, dict):
++        raise ValueError("Invalid accounting record")
++    fields = set(d)
++    if "schema_version" in d:
++        if type(d["schema_version"]) is not int or d["schema_version"] != _STATE_VERSION:
++            raise ValueError("Unsupported accounting schema")
++        if fields != _LEGACY_FIELDS | {"accounting_owner", "schema_version"}:
++            raise ValueError("Incomplete versioned accounting record")
++    elif fields not in (_LEGACY_FIELDS, _LEGACY_FIELDS | {"accounting_owner"}):
++        raise ValueError("Incomplete legacy accounting record")
++    if not isinstance(d["print_id"], str) or not d["print_id"].strip() or not isinstance(d["filename"], str):
++        raise ValueError("Invalid print identity")
++    for key in ("owner", "job_id"):
++        if d[key] is not None and not isinstance(d[key], str):
++            raise ValueError("Invalid accounting text")
++    for key in ("current_spool", "start_spool"):
++        _spool_id(d[key])
++    if d["started_at"] is not None:
++        _nonnegative(d["started_at"])
++    carry, raw, snapshot = (_nonnegative(d[k]) for k in ("carry_mm", "last_raw_mm", "snapshot_mm"))
++    if not math.isfinite(carry + raw) or (snapshot > carry + raw and not math.isclose(snapshot, carry + raw)):
++        raise ValueError("Inconsistent extrusion snapshot")
++    if type(d["resets"]) is not int or d["resets"] < 0:
++        raise ValueError("Invalid reset count")
++    per = d["per_spool"]
++    if not isinstance(per, list):
++        raise ValueError("Invalid spool shares")
++    shares = {}
++    for row in per:
++        if not isinstance(row, list) or len(row) != 2:
++            raise ValueError("Invalid spool share")
++        key = _spool_id(row[0])
++        if key in shares:
++            raise ValueError("Duplicate spool share")
++        shares[key] = _nonnegative(row[1])
++    if not math.isclose(sum(shares.values()), snapshot, rel_tol=1e-9, abs_tol=1e-6):
++        raise ValueError("Spool shares do not match snapshot")
++    validate_owner(d.get("accounting_owner", "spooler"))
++    return shares
++
++
+ class PrintAccounting:
+     def __init__(self, print_id: str | None = None, current_spool=None, start_spool=None,
+                  filename: str = "", started_at: float | None = None, job_id: str | None = None,
+                  owner: str | None = None, accounting_owner: str = "spooler"):
+         self._accounting_owner = validate_owner(accounting_owner)
+         self.print_id = print_id or uuid.uuid4().hex
+         self.job_id = job_id                  # the queue job that started this print, when there is one
+         self.owner = owner                    # who started it, when a queue job carried one
+         self.current_spool = current_spool    # spool feeding the extruder now (None = none linked)
+         self.start_spool = start_spool        # printer-location spool seen at the start (single-material)
+         self.filename = filename
+         self.started_at = started_at          # epoch seconds, None if unknown (adopted mid-print)
+         self.carry_mm = 0.0                   # extrusion before the last counter reset(s)
+         self.last_raw_mm = 0.0                # the printer's most recent figure
+         self.snapshot_mm = 0.0                # total at the last spool switch
+         self.per_spool: dict = {}             # spool id (or None) -> mm
+         self.resets = 0
+ 
+     # ── numbers ──────────────────────────────────────────────────────────────
+ 
+     @property
+     def accounting_owner(self) -> str:
+         """Frozen at job start, independent of the person who submitted it."""
+         return self._accounting_owner
+ 
+     def total_mm(self) -> float:
+         return self.carry_mm + self.last_raw_mm
+ 
+     def observe(self, raw_mm) -> bool:
+         """Feed the printer's latest figure. Returns True if it was read as a
+         counter reset (so the caller can log it)."""
+         try:
+             raw = float(raw_mm or 0)
+-        except (TypeError, ValueError):
++        except (TypeError, ValueError, OverflowError):
+             return False
++        if isinstance(raw_mm, bool) or not math.isfinite(raw) or raw < 0:
++            return False
+         reset = False
+         if raw >= self.last_raw_mm:
+             self.last_raw_mm = raw
+         elif raw < RESET_FRACTION * self.last_raw_mm and self.last_raw_mm - raw > NOISE_MM:
+             self.carry_mm += self.last_raw_mm       # new segment; what came before still counts
+             self.last_raw_mm = raw
+             self.resets += 1
+             reset = True
+         # else: a dip, not a reset -- keep the higher value
+         return reset
+ 
+     def switch_spool(self, new_spool, from_idle: bool = False) -> None:
+         """The feeding spool changed: everything extruded since the last switch
+         belongs to the outgoing spool.
+ 
+         from_idle: the printer reported no active slot until now (e.g. -1 right
+         after a print starts). What was counted in that gap has no spool of its
+         own, so it goes to the first spool that takes over instead of being
+         thrown away as "unknown"."""
+         if new_spool == self.current_spool:
+             return
+         if from_idle and new_spool is not None and self.current_spool is None and not self.per_spool:
+             self.current_spool = new_spool
+             return
+         self._attribute_to_current()
+         self.current_spool = new_spool
+ 
+     def reassign_spool(self, old_spool, new_spool) -> None:
+         """A link was corrected: what this print charged to old_spool is new_spool's.
+ 
+         Used when a person links the spool that was really in the slot during
+         the print. Everything the old link has taken so far moves over; the
+         current segment is closed first, so nothing is left on the old id."""
+         if old_spool == new_spool:
+             return
+         self._attribute_to_current()
+         mm = self.per_spool.pop(old_spool, 0.0)
+         if mm:
+             self.per_spool[new_spool] = self.per_spool.get(new_spool, 0.0) + mm
+         if self.current_spool == old_spool:
+             self.current_spool = new_spool
+         if self.start_spool == old_spool:
+             self.start_spool = new_spool
+ 
+     def _attribute_to_current(self) -> None:
+         delta = self.total_mm() - self.snapshot_mm
+         if delta > 0:
+             self.per_spool[self.current_spool] = self.per_spool.get(self.current_spool, 0.0) + delta
+         self.snapshot_mm = self.total_mm()
+ 
+     def finish(self) -> dict:
+         """The print is over: attribute the rest and return {spool: mm}."""
+         self._attribute_to_current()
+         return dict(self.per_spool)
+ 
+     # ── persistence ──────────────────────────────────────────────────────────
+ 
+     def to_dict(self) -> dict:
+         return {
+             "print_id": self.print_id, "job_id": self.job_id, "owner": self.owner,
+             "accounting_owner": self.accounting_owner,
++            "schema_version": _STATE_VERSION,
+             "current_spool": self.current_spool, "start_spool": self.start_spool,
+             "filename": self.filename, "started_at": self.started_at, "carry_mm": self.carry_mm,
+             "last_raw_mm": self.last_raw_mm, "snapshot_mm": self.snapshot_mm, "resets": self.resets,
+             "per_spool": [[k, v] for k, v in self.per_spool.items()],   # JSON keys can't be None/int
+         }
+ 
+     @classmethod
+     def from_dict(cls, d: dict) -> "PrintAccounting":
++        shares = _validated_record(d)
+         a = cls(d.get("print_id"), d.get("current_spool"), d.get("start_spool"),
+                 d.get("filename", ""), d.get("started_at"), d.get("job_id"), d.get("owner"),
+                 d.get("accounting_owner", "spooler"))
+         a.carry_mm = float(d.get("carry_mm") or 0)
+         a.last_raw_mm = float(d.get("last_raw_mm") or 0)
+         a.snapshot_mm = float(d.get("snapshot_mm") or 0)
+         a.resets = int(d.get("resets") or 0)
+-        a.per_spool = {k: float(v) for k, v in (d.get("per_spool") or [])}
++        a.per_spool = shares
+         return a
+ 
+ 
+ # ── the state file: one entry per printer with a print in progress ──────────
+ 
+ def _file():
+     return persistence.DATA_DIR / "active_prints.json"
+ 
+ 
+ def _load_all() -> dict:
+     try:
+-        data = json.loads(_file().read_text())
++        data = json.loads(_file().read_text(), object_pairs_hook=_unique_pairs,
++                          parse_constant=_reject_constant)
+     except FileNotFoundError:
+         return {}
+     except ValueError:
+         raise ValueError("Invalid active accounting file. Restore a verified backup before continuing.") from None
+     if not isinstance(data, dict):
+         raise ValueError("Invalid active accounting file. Restore a verified backup before continuing.")
+     return data
+ 
+ 
+ def save_active(printer_id: str, acct: PrintAccounting) -> None:
+     with _lock:
+         data = _load_all()
+         data[printer_id] = acct.to_dict()
+-        persistence._atomic_write(_file(), json.dumps(data))
++        persistence._atomic_write(_file(), json.dumps(data, allow_nan=False))
+ 
+ 
+ def load_active(printer_id: str) -> PrintAccounting | None:
+     data = _load_all()
+     if printer_id not in data:
+         return None
+     # Treating a damaged record as absent would silently adopt this job under
+     # today's owner and could cause a second debit after a restart.
+     record = data[printer_id]
+     if not isinstance(record, dict) or not isinstance(record.get("print_id"), str) or not record["print_id"]:
+         raise ValueError("Invalid active accounting record. Restore a verified backup before continuing.")
+     try:
+         return PrintAccounting.from_dict(record)
+     except (AttributeError, TypeError, ValueError, OverflowError):
+         raise ValueError("Invalid active accounting record. Restore a verified backup before continuing.") from None
+ 
+ 
+ def clear_active(printer_id: str) -> None:
+     with _lock:
+         data = _load_all()
+         if data.pop(printer_id, None) is not None:
+-            persistence._atomic_write(_file(), json.dumps(data))
++            persistence._atomic_write(_file(), json.dumps(data, allow_nan=False))
+diff --git a/firmware.py b/firmware.py
+--- a/firmware.py
++++ b/firmware.py
+@@ -1,85 +1,87 @@
+ """
+ Which printer firmware versions have been tested with this version of Spooler.
+ 
+ Spooler speaks reverse-engineered protocols, which break when a manufacturer
+ changes its firmware. printers/tested_firmware.json lists the versions known to
+ work; the printer card shows a yellow notice for anything else. It is
+ information only: nothing is ever blocked.
+ """
+ 
+ import fnmatch
+ import json
+ from pathlib import Path
+ 
+ import persistence
+ 
+ TESTED_FILE = Path(__file__).parent / "printers" / "tested_firmware.json"
+ 
+ 
+ def _load() -> dict:
+     try:
+         data = json.loads(TESTED_FILE.read_text())
+         return data if isinstance(data, dict) else {}
+     except Exception:
+         return {}
+ 
+ 
+ def reported_version(version) -> str | None:
+     """Keep the original case for display and suppress missing readings."""
+-    value = str(version or "").strip()
++    if not isinstance(version, str):
++        return None
++    value = version.strip()
+     return None if value in ("", "?") else value
+ 
+ 
+ def _norm(version) -> str:
+     return (reported_version(version) or "").lower()
+ 
+ 
+ def _entry(printer_type: str) -> dict:
+     e = _load().get(printer_type)
+     return e if isinstance(e, dict) else {}
+ 
+ 
+ def is_tested(printer_type: str, version) -> bool | None:
+     """True / False, or None when the version isn't known (no verdict)."""
+     v = _norm(version)
+     if not v:
+         return None
+     return any(fnmatch.fnmatchcase(v, _norm(p)) for p in _entry(printer_type).get("tested", []))
+ 
+ 
+ def note_for(printer_type: str, version) -> str | None:
+     v = _norm(version)
+     if not v:
+         return None
+     notes = _entry(printer_type).get("notes") or {}
+     for pattern, text in notes.items():
+         if fnmatch.fnmatchcase(v, _norm(pattern)):
+             return text
+     return None
+ 
+ 
+ # ── what each printer last reported, to notice a firmware change ────────────
+ 
+ def _seen_file():
+     return persistence.DATA_DIR / "firmware_seen.json"
+ 
+ 
+ def last_seen(printer_id: str) -> str | None:
+     try:
+         return reported_version((json.loads(_seen_file().read_text()) or {}).get(printer_id))
+     except Exception:
+         return None
+ 
+ 
+ def remember(printer_id: str, version: str) -> None:
+     known = reported_version(version)
+     if known is None:
+         return
+     try:
+         data = json.loads(_seen_file().read_text())
+         if not isinstance(data, dict):
+             data = {}
+     except Exception:
+         data = {}
+     data[printer_id] = known
+     persistence._atomic_write(_seen_file(), json.dumps(data))
+diff --git a/ledger.py b/ledger.py
+--- a/ledger.py
++++ b/ledger.py
+@@ -1,354 +1,419 @@
+ """
+ Ledger of filament deductions waiting to reach (or already sent to) Spoolman.
+ 
+ Why it exists: a print's filament use used to be sent to Spoolman once, in the
+ background, and forgotten if that failed (Spoolman down, restarting, deleted
+ spool ...). Now every deduction is written here FIRST, and a sender keeps
+ trying until Spoolman has taken it, or a person decides what to do.
+ 
+ Rules that make it safe:
+ * The entry id is "<print id>:<spool id>", so the same print can never produce
+   two entries for the same spool, however often an end-of-print is seen.
+ * An entry is never sent twice: Spoolman's /use is not idempotent, so before
+   sending an entry is marked "sending". If Spooler stops mid-send, or Spoolman
+   goes silent after receiving the request, the outcome is unknown; those
+   entries stop and wait for a person (Retry / Discard) instead of guessing.
+ * Failures back off (30 s, 2 min, 10 min, then hourly) instead of hammering.
+ """
+ 
+ import json
++import math
+ import logging
+ import threading
+ import time
+ 
+ import persistence
+ 
+ log = logging.getLogger(__name__)
+ 
+ STATUSES = ("pending", "sending", "sent", "failed", "discarded", "dismissed")
+ UNSENT = ("pending", "sending", "failed")
+ BACKOFF_S = (30, 120, 600, 3600)          # then hourly
+ ATTENTION_AFTER = 3                        # attempts before the menu badge shows up
+ KEEP_DAYS = 90
+ 
+ _lock = threading.Lock()
+ 
+ 
+ def _file():
+     return persistence.DATA_DIR / "spoolman_ledger.json"
+ 
+ 
++def _ledger_unique_pairs(pairs):
++    result = {}
++    for key, value in pairs:
++        if key in result:
++            raise ValueError("Duplicate ledger key")
++        result[key] = value
++    return result
++
++
++def _ledger_reject_constant(_value):
++    raise ValueError("Non-finite ledger number")
++
++
++def _ledger_number(value):
++    if type(value) not in (int, float):
++        raise ValueError("Invalid ledger quantity")
++    try:
++        valid = math.isfinite(value) and value >= 0
++    except OverflowError:
++        valid = False
++    if not valid:
++        raise ValueError("Invalid ledger quantity")
++
++
++def _ledger_counter(value, optional=False):
++    if optional and value is None:
++        return
++    if type(value) is not int or value < 0:
++        raise ValueError("Invalid ledger counter or timestamp")
++
++
++def _validate_ledger_entries(data):
++    required = {"id", "history_id", "printer_id", "spool_id", "grams", "mm",
++                "created_at", "status", "attempts", "last_error", "sent_at",
++                "next_try_at", "location", "note"}
++    if not isinstance(data, list):
++        raise ValueError("Invalid deduction ledger")
++    seen = set()
++    for row in data:
++        if not isinstance(row, dict) or not required <= row.keys():
++            raise ValueError("Incomplete deduction ledger row")
++        for field in ("id", "history_id", "printer_id"):
++            if not isinstance(row[field], str) or not row[field].strip():
++                raise ValueError("Invalid ledger identity")
++        if row["id"] in seen:
++            raise ValueError("Duplicate ledger entry identity")
++        seen.add(row["id"])
++        spool = row["spool_id"]
++        if spool is not None and not (type(spool) is int and spool >= 0) and not (
++                isinstance(spool, str) and spool.strip()):
++            raise ValueError("Invalid ledger spool identity")
++        prefix = row["history_id"] + ":"
++        if row["id"] not in (prefix + "none", prefix + str(spool)):
++            raise ValueError("Inconsistent deduction identity")
++        if row["status"] not in STATUSES:
++            raise ValueError("Invalid deduction status")
++        for field in ("grams", "mm"):
++            _ledger_number(row[field])
++        for field in ("created_at", "attempts"):
++            _ledger_counter(row[field])
++        for field in ("sent_at", "next_try_at"):
++            _ledger_counter(row[field], optional=True)
++        for field in ("last_error", "location", "note"):
++            if row[field] is not None and not isinstance(row[field], str):
++                raise ValueError("Invalid ledger text")
++    return data
++
++
++def parse_ledger(text):
++    return _validate_ledger_entries(json.loads(
++        text, object_pairs_hook=_ledger_unique_pairs,
++        parse_constant=_ledger_reject_constant))
++
++
+ def _read_entries() -> list:
+-    """Absence is normal on first use. Never replace a damaged ledger with a new one."""
+     try:
+-        data = json.loads(_file().read_text())
++        return parse_ledger(_file().read_text())
+     except FileNotFoundError:
+         return []
+-    if not isinstance(data, list) or any(
+-        not isinstance(row, dict) or not isinstance(row.get("printer_id"), str)
+-        or not row["printer_id"] or row.get("status") not in STATUSES
+-        or not isinstance(row.get("id"), str) or not row["id"] for row in data
+-    ):
+-        raise ValueError("Invalid deduction ledger. Restore a verified backup before continuing.")
+-    return data
+ 
+ 
+ def _load() -> list:
+-    try:
+-        return _read_entries()
+-    except (OSError, ValueError):
+-        log.error("Cannot read the deduction ledger. Check permissions and restore a verified backup.")
+-        return []
++    # A damaged ledger must not appear to be empty.
++    return _read_entries()
+ 
+ 
+ def has_unsettled(printer_id: str) -> bool:
+     """Reject handover unless there is positive evidence the old queue is clear."""
+     try:
+         with _lock:
+             return any(row["printer_id"] == printer_id and row["status"] in UNSENT
+                        for row in _read_entries())
+     except (OSError, ValueError):
+         return True
+ 
+ 
+ def _save(entries: list) -> None:
+-    persistence._atomic_write(_file(), json.dumps(entries, indent=2), mode=0o600)
++    _validate_ledger_entries(entries)
++    persistence._atomic_write(_file(), json.dumps(entries, indent=2, allow_nan=False), mode=0o600)
+ 
+ 
+ def backoff_s(attempts: int) -> int:
+     return BACKOFF_S[min(max(attempts, 1), len(BACKOFF_S)) - 1]
+ 
+ 
+ def entry_id(history_id: str, spool_id) -> str:
+     return f"{history_id}:{spool_id if spool_id is not None else 'none'}"
+ 
+ 
+ def add(history_id: str, printer_id: str, spool_id, grams: float, mm: float, *, status: str = "pending",
+         reason: str | None = None, location: str | None = None, note: str | None = None,
+         now: float | None = None) -> bool:
+     """Record a deduction. False (and nothing changes) if this print already
+     has an entry for that spool."""
+     now = now if now is not None else time.time()
+     eid = entry_id(history_id, spool_id)
+     entry = {
+         "id": eid, "history_id": history_id, "printer_id": printer_id, "spool_id": spool_id,
+         "grams": round(float(grams), 2), "mm": round(float(mm), 1), "created_at": int(now), "status": status,
+         "attempts": 0, "last_error": reason if status == "discarded" else None, "sent_at": None,
+         "next_try_at": 0 if status == "pending" else None,
+         "location": location, "note": note,
+     }
+     with _lock:
+         entries = _read_entries()
+         if any(e.get("id") == eid for e in entries):
+             return False
+         entries.append(entry)
+         _save(entries)
+     return True
+ 
+ 
+ def get(eid: str) -> dict | None:
+     return next((dict(e) for e in _load() if e.get("id") == eid), None)
+ 
+ 
+ def all_entries() -> list:
+     return _load()
+ 
+ 
+ def unsent() -> list:
+     return [e for e in _load() if e.get("status") in UNSENT]
+ 
+ 
+ def summary() -> dict:
+     items = unsent()
+     attention = [e for e in items if e["status"] == "failed" and (e.get("attempts", 0) >= ATTENTION_AFTER
+                                                                    or e.get("next_try_at") is None)]
+     return {"unsent": len(items), "attention": len(attention)}
+ 
+ 
+ def due(now: float | None = None) -> list:
+     now = now if now is not None else time.time()
+     return [e for e in _load()
+             if e.get("status") in ("pending", "failed") and e.get("next_try_at") is not None
+             and e["next_try_at"] <= now]
+ 
+ 
+ def _update(eid: str, fn) -> dict | None:
+     with _lock:
+         entries = _load()
+         for e in entries:
+             if e.get("id") == eid:
+                 fn(e)
+                 _save(entries)
+                 return dict(e)
+     return None
+ 
+ 
+ def mark_sending(eid: str) -> dict | None:
+     """Claim an entry before sending it. None if it is no longer sendable
+     (already sent, discarded, or claimed by someone else)."""
+     claimed = {}
+ 
+     def f(e):
+         if e.get("status") in ("pending", "failed"):
+             e["status"] = "sending"
+             e["attempts"] = e.get("attempts", 0) + 1
+             claimed["ok"] = True
+     out = _update(eid, f)
+     return out if claimed else None
+ 
+ 
+ def mark_sent(eid: str, now: float | None = None) -> None:
+     def f(e):
+         e["status"] = "sent"
+         e["sent_at"] = int(now if now is not None else time.time())
+         e["last_error"] = None
+         e["next_try_at"] = None
+     _update(eid, f)
+ 
+ 
+ def mark_failed(eid: str, error: str, *, retry: bool = True, min_wait_s: int = 0, now: float | None = None) -> None:
+     """The attempt didn't go through. retry=False means "wait for a person"."""
+     now = now if now is not None else time.time()
+ 
+     def f(e):
+         e["status"] = "failed"
+         e["last_error"] = error
+         e["next_try_at"] = int(now + max(backoff_s(e.get("attempts", 1)), min_wait_s)) if retry else None
+     _update(eid, f)
+ 
+ 
+ def retry_now(eid: str) -> bool:
+     done = {}
+ 
+     def f(e):
+         if e.get("status") in ("failed", "pending"):
+             e["status"] = "pending"
+             e["next_try_at"] = 0
+             done["ok"] = True
+     _update(eid, f)
+     return bool(done)
+ 
+ 
+ def discard(eid: str, reason: str) -> bool:
+     done = {}
+ 
+     def f(e):
+         if e.get("status") in UNSENT:
+             e["status"] = "discarded"
+             e["last_error"] = reason
+             e["next_try_at"] = None
+             done["ok"] = True
+     _update(eid, f)
+     return bool(done)
+ 
+ 
+ def dismiss(eid: str) -> bool:
+     """Hide an already-discarded entry from the list (the user has seen it)."""
+     done = {}
+ 
+     def f(e):
+         if e.get("status") == "discarded":
+             e["status"] = "dismissed"
+             done["ok"] = True
+     _update(eid, f)
+     return bool(done)
+ 
+ 
+ def recover_interrupted() -> int:
+     """At startup: entries left "sending" were interrupted, so whether Spoolman
+     took them is unknown. Stop them for a person to decide (never auto-resend)."""
+     n = {"n": 0}
+     with _lock:
+         entries = _load()
+         for e in entries:
+             if e.get("status") == "sending":
+                 e["status"] = "failed"
+                 e["next_try_at"] = None
+                 e["last_error"] = ("Spooler stopped while sending this, so it is not known whether Spoolman "
+                                    "received it. Check the spool in Spoolman, then Retry or Discard.")
+                 n["n"] += 1
+         if n["n"]:
+             _save(entries)
+     return n["n"]
+ 
+ 
+ def cleanup(days: int = KEEP_DAYS, now: float | None = None) -> int:
+     """Forget sent/discarded entries older than `days`."""
+     cutoff = (now if now is not None else time.time()) - days * 86400
+     with _lock:
+         entries = _load()
+         kept = [e for e in entries if e.get("status") in UNSENT
+                 or (e.get("sent_at") or e.get("created_at") or 0) >= cutoff]
+         if len(kept) != len(entries):
+             _save(kept)
+         return len(entries) - len(kept)
+ 
+ 
+ # ── sending ──────────────────────────────────────────────────────────────────
+ 
+ def process_due(use_fn, find_spool_fn, on_sent=None, now: float | None = None) -> int:
+     """Try every entry that is due, once. Blocking (network); run in an
+     executor. `use_fn(spool_id, grams)` -> spoolman.spoolman_use-style dict;
+     `find_spool_fn(printer_id)` -> ("found", id) | ("none", None) | ("unreachable", None).
+     Returns how many entries changed state."""
+     changed = 0
+     for e in due(now):
+         claimed = mark_sending(e["id"])
+         if claimed is None:
+             continue
+         changed += 1
+         spool_id = claimed.get("spool_id")
+         if spool_id is None:
+             # Spoolman was unreachable when the print ended, so the spool wasn't
+             # known; use whatever spool is at this printer's location now.
+             outcome, found = find_spool_fn(claimed["printer_id"])
+             if outcome == "unreachable":
+                 mark_failed(claimed["id"], "Could not reach Spoolman", now=now)
+                 continue
+             if outcome == "none":
+                 mark_failed(claimed["id"], "No spool is assigned to this printer in Spoolman",
+                             min_wait_s=3600, now=now)
+                 continue
+             spool_id = found
+             # Bind via default arg: ruff B023 — the lambda runs synchronously in
+             # _update, but binding _sid makes the capture independent of the loop.
+             _update(claimed["id"], lambda x, _sid=spool_id: x.update(spool_id=_sid))
+         log.debug("[Ledger] sending %s: %.1f g -> spool %s (attempt %s)",
+                   claimed["id"], claimed.get("grams") or 0, spool_id,
+                   claimed.get("attempts"))
+         res = use_fn(spool_id, claimed["grams"])
+         kind = res.get("outcome")
+         if kind == "ok":
+             log.debug("[Ledger] sent %s: %.1f g -> spool %s",
+                       claimed["id"], claimed.get("grams") or 0, spool_id)
+             mark_sent(claimed["id"], now)
+             if on_sent:
+                 try:
+                     on_sent(claimed, res.get("result") or {})
+                 except Exception as err:
+                     log.warning(f"[Ledger] after-send hook failed: {type(err).__name__}")
+         elif kind == "not_found":
+             mark_failed(claimed["id"], res.get("message", "Spool not found"), min_wait_s=3600, now=now)
+         elif kind == "uncertain":
+             log.debug("[Ledger] uncertain for %s: %s", claimed["id"], res.get("message"))
+             mark_failed(claimed["id"], res.get("message", "Unknown whether Spoolman received this"),
+                         retry=False, now=now)
+         else:
+             log.debug("[Ledger] failed for %s (spool %s): %s",
+                       claimed["id"], spool_id, res.get("message"))
+             mark_failed(claimed["id"], res.get("message", "Spoolman did not accept it"), now=now)
+     return changed
+ 
+ 
+ # ── background sender ────────────────────────────────────────────────────────
+ 
+ _wake_cb = None
+ 
+ 
+ def set_wake(callback) -> None:
+     """The sender registers how to wake it up (called from any thread)."""
+     global _wake_cb
+     _wake_cb = callback
+ 
+ 
+ def kick() -> None:
+     """New or retried work: try soon instead of waiting for the next tick."""
+     cb = _wake_cb
+     if cb is not None:
+         try:
+             cb()
+         except Exception:
+             pass
+ 
+ 
+ async def sender_loop(enabled_fn, use_fn, find_spool_fn, on_sent=None, on_change=None,
+                       tick_s: float = 30.0) -> None:
+     """Forever: send what is due (while `enabled_fn()`), clean old entries now
+     and then, and tell `on_change(summary)` after anything moved."""
+     import asyncio
+     loop = asyncio.get_running_loop()
+     wake = asyncio.Event()
+     set_wake(lambda: loop.call_soon_threadsafe(wake.set))
+     recovered = await loop.run_in_executor(None, recover_interrupted)
+     if recovered:
+         log.info(f"[Ledger] {recovered} deduction(s) were interrupted by a restart and now wait for a decision")
+     last_cleanup = 0.0
+     while True:
+         try:
+             if time.time() - last_cleanup > 6 * 3600:
+                 last_cleanup = time.time()
+                 removed = await loop.run_in_executor(None, cleanup)
+                 if removed:
+                     log.debug(f"[Ledger] Forgot {removed} old entr{'y' if removed == 1 else 'ies'}")
+             if enabled_fn():
+                 changed = await loop.run_in_executor(
+                     None, lambda: process_due(use_fn, find_spool_fn, on_sent))
+                 if changed and on_change:
+                     on_change(summary())
+         except Exception as e:
+             log.warning(f"[Ledger] sender error: {type(e).__name__}: {e}")
+         try:
+             await asyncio.wait_for(wake.wait(), tick_s)
+         except TimeoutError:
+             pass
+         wake.clear()
+diff --git a/tests/test_accounting_owner_candidate.py b/tests/test_accounting_owner_candidate.py
+--- a/tests/test_accounting_owner_candidate.py
++++ b/tests/test_accounting_owner_candidate.py
+@@ -1,266 +1,267 @@
+ """Exercise the actual printer transitions against temporary state and a fake inventory."""
+ import asyncio
+ import json
+ from types import SimpleNamespace
+ from unittest.mock import AsyncMock, Mock
+ 
+ import pytest
+ 
+ import features
+ import ledger
+ import persistence
+ import printaccount
+ import prints
+ import state
+ from printaccount import PrintAccounting
+ from printers import base
+ from printers.cc1 import CC1Connection
+ from printers.cc2 import CC2Connection
+ from printers.moonraker import MoonrakerConnection
+ from printers.prusa import PrusaConnection
+ 
+ 
+ def test_saved_owner_snapshot():
+     acct = PrintAccounting(accounting_owner="external")
+     acct.observe(120)
+     restored = PrintAccounting.from_dict(acct.to_dict())
+     assert restored.accounting_owner == "external" and restored.total_mm() == 120
+     old = acct.to_dict()
+     old.pop("accounting_owner")
++    old.pop("schema_version")  # actual unversioned legacy record
+     assert PrintAccounting.from_dict(old).accounting_owner == "spooler"
+ 
+ 
+ def test_dynamic_moonraker_url():
+     p = MoonrakerConnection("fixture", "printer.invalid", "Fixture")
+     assert p._base == "http://printer.invalid:7125"
+     p.moonraker_port = 80
+     assert p._base == "http://printer.invalid:80"
+     p.ip = "2001:db8::1"
+     assert p._base == "http://[2001:db8::1]:80"
+ 
+ 
+ @pytest.fixture
+ def printer(monkeypatch):
+     features.set_enabled("spoolman", True)
+     monkeypatch.setattr(base, "get_spool_density", lambda _: 1.24)
+     monkeypatch.setattr(base, "last_spool_info", lambda _: {"status": "unreachable"})
+     monkeypatch.setattr(state, "broadcast_to_browsers", AsyncMock())
+     monkeypatch.setattr(ledger, "kick", Mock())
+ 
+     def make(key="fixture", owner="external"):
+         p = CC2Connection(key, "printer.invalid", "Fixture")
+         p.connected = True
+         p.accounting_owner = owner
+         p._finish_print_extras = AsyncMock()
+         p._auto_light = AsyncMock()
+         state.printers[key] = p
+         state.tray_map[key] = {"0": 1, "1": 2}
+         return p
+     return make
+ 
+ 
+ async def sample(p, status, mm=0, tray=0, filename="sample.gcode"):
+     p.status = {"PrintInfo": {"Status": status, "TotalExtrusion": mm, "Filename": filename},
+                 "canvas_info": {"active_tray_id": tray, "canvas_list": [{"canvas_id": 0}]}}
+     await p._check_print_transition()
+ 
+ 
+ @pytest.mark.parametrize("enabled", [True, False])
+ async def test_external_owner_creates_no_debit_but_keeps_usage_and_old_entries(printer, enabled):
+     p = printer()
+     features.set_enabled("spoolman", enabled)
+     for status in ("pending", "failed", "sending", "sent", "discarded"):
+         ledger.add(status, p.id, 1, 3, 1000, status=status)
+     before = ledger._file().read_bytes()
+     await sample(p, 0)
+     await sample(p, 13)
+     await sample(p, 13, 600)
+     assert p.to_dict()["filament_mm"] == 600
+     assert prints.current(p.id)["accounting_owner"] == "external"
+     assert p.to_dict()["active_accounting_owner"] == "external"
+     p._on_tray_change(2)
+     await sample(p, 9, 1600, tray=1)
+     [entry] = persistence.load_history()
+     assert entry["accounting_owner"] == "external" and entry["filament_mm"] == 1600
+     assert entry["spools"] == [{"id": 1, "g": 1.8}, {"id": 2, "g": 3.0}]
+     assert prints.get(entry["id"])["accounting_owner"] == "external"
+     assert p.to_dict()["active_accounting_owner"] is None
+     assert printaccount.load_active(p.id) is None
+     assert ledger._file().read_bytes() == before
+     ledger.kick.assert_not_called()
+ 
+ 
+ @pytest.mark.parametrize("resume", [True, False])
+ @pytest.mark.parametrize(("saved", "current"), [("external", "spooler"), ("spooler", "external")])
+ async def test_restart_and_orphan_use_saved_ownership(printer, saved, current, resume):
+     p = printer(owner=saved)
+     await sample(p, 0)
+     p._pending_owner = "tester"
+     await sample(p, 13)
+     await sample(p, 13, 600)
+     print_id = p._acct.print_id
+     p.save_accounting_now()
+     q = printer(owner=current)
+     if resume:
+         await sample(q, 13, 800)
+         assert q.to_dict()["active_accounting_owner"] == saved
+     await sample(q, 9, 1000)
+     [entry] = persistence.load_history()
+     assert entry["id"] == print_id and entry["owner"] == "tester"
+     assert entry["accounting_owner"] == saved and entry["filament_mm"] == 1000
+     assert entry["spools"] == [{"id": 1, "g": 3.0}]
+     assert [row["history_id"] for row in ledger.all_entries()] == ([print_id] if saved == "spooler" else [])
+ 
+ 
+ async def test_concurrent_end_notifications_and_independent_writers(printer):
+     external, local = printer(), printer("local", "spooler")
+     for p in (external, local):
+         await sample(p, 13, 600)
+     await asyncio.gather(*(sample(p, 9, 600) for p in (external, local, external, local)))
+     assert sorted(e["accounting_owner"] for e in persistence.load_history()) == ["external", "spooler"]
+     [row] = ledger.all_entries()
+     assert row["printer_id"] == local.id
+     # Fake external writer accounted once. Only the local job should also be delivered.
+     applied = [1.8]
+ 
+     def use(spool_id, grams):
+         applied.append(grams)
+         return {"outcome": "ok"}
+ 
+     assert ledger.process_due(use, None) == 1
+     assert ledger.process_due(use, None) == 0
+     assert applied == [1.8, 1.8]
+ 
+ 
+ async def test_invalid_saved_owner_is_never_reinterpreted_as_local(printer):
+     p = printer(owner="spooler")
+     data = PrintAccounting(filename="sample.gcode").to_dict()
+     data["accounting_owner"] = "unrecognised"
+     raw = json.dumps({p.id: data})
+     printaccount._file().write_text(raw)
+     with pytest.raises(ValueError, match="accounting"):
+         await sample(p, 13, 600)
+     assert printaccount._file().read_text() == raw and not ledger.all_entries()
+ 
+ 
+ async def test_handover_requires_observed_idle_and_no_pending_job(printer):
+     p = printer()
+     assert not p.can_change_accounting_owner()
+     await sample(p, 0)
+     assert p.can_change_accounting_owner()
+     async with p._transition_lock:
+         assert not p.can_change_accounting_owner()
+         assert p.can_change_accounting_owner(ignore_lock=True)
+     p._pending_job_id = "queued"
+     assert not p.can_change_accounting_owner()
+     await sample(p, 13)
+     assert not p.can_change_accounting_owner()
+     await sample(p, 6)
+     assert not p.can_change_accounting_owner()
+     await sample(p, 9, 1000)
+     assert p.can_change_accounting_owner()
+     p.connected = False
+     assert not p.can_change_accounting_owner()
+ 
+ 
+ @pytest.mark.parametrize("adapter", [CC1Connection, CC2Connection, MoonrakerConnection, PrusaConnection])
+ async def test_handover_needs_fresh_idle_after_reconnect(adapter):
+     p = adapter("fixture", "printer.invalid", "Fixture")
+     p.connected = True
+     await sample(p, 0)
+     assert p.can_change_accounting_owner()
+     p.connected = False
+     p._mark_offline("silent")
+     p.connected = True
+     p._mark_online()
+     assert not p.can_change_accounting_owner()
+     if isinstance(p, CC2Connection):
+         await p._check_cc2_transition({"software_version": {"ota_version": "?"}})
+         assert not p.can_change_accounting_owner()
+     await sample(p, 0)
+     assert p.can_change_accounting_owner()
+ 
+ 
+ async def test_old_ledger_can_still_send_after_external_job(printer):
+     p = printer()
+     ledger.add("previous", p.id, 1, 3.0, 1000)
+     await sample(p, 13, 600, tray=3)
+     await sample(p, 9, 600, tray=3)
+     [entry] = persistence.load_history()
+     assert entry["spools"] == [] and entry["filament_g"] == 1.8
+     use = Mock(return_value={"outcome": "ok"})
+     assert ledger.process_due(use, None) == 1
+     use.assert_called_once_with(1, 3.0)
+     assert not ledger.has_unsettled(p.id)
+ 
+ 
+ async def test_repairing_corrupt_ledger_does_not_duplicate_a_finished_local_print(printer):
+     p = printer(owner="spooler")
+     await sample(p, 13, 600)
+     ledger._file().write_text("{")
+     with pytest.raises(ValueError):
+         await sample(p, 9, 600)
+     assert ledger._file().read_text() == "{"
+     ledger._file().write_text("[]")
+     await sample(p, 9, 600)
+     [entry] = persistence.load_history()
+     [row] = ledger.all_entries()
+     assert row["history_id"] == entry["id"]
+ 
+ 
+ @pytest.mark.parametrize("status", ledger.STATUSES)
+ def test_handover_checks_only_unsettled_debits_for_this_printer(status):
+     assert not ledger.has_unsettled("fixture")
+     ledger.add("previous", "fixture", 1, 3, 1000, status=status)
+     assert ledger.has_unsettled("fixture") == (status in ledger.UNSENT)
+     assert not ledger.has_unsettled("other")
+ 
+ 
+ @pytest.mark.parametrize("raw", ["{", "{}", "[null]", '[{"status":"sent"}]', '[{"printer_id":"fixture"}]'])
+ def test_damaged_ledger_blocks_handover_and_cannot_be_overwritten(raw):
+     ledger._file().write_text(raw)
+     assert ledger.has_unsettled("fixture")
+     with pytest.raises(ValueError):
+         ledger.add("sample", "fixture", 1, 3, 1000)
+     assert ledger._file().read_text() == raw
+ 
+ 
+ @pytest.mark.parametrize("raw", ["{", "[]", '{"fixture":null}', '{"fixture":{}}'])
+ def test_damaged_active_state_is_not_treated_as_an_absent_print(raw):
+     printaccount._file().write_text(raw)
+     with pytest.raises(ValueError, match="accounting"):
+         printaccount.load_active("fixture")
+     assert printaccount._file().read_text() == raw
+ 
+ 
+ def test_unreadable_state_blocks_handover():
+     ledger._file().mkdir()
+     printaccount._file().mkdir()
+     assert ledger.has_unsettled("fixture")
+     with pytest.raises(OSError):
+         printaccount.load_active("fixture")
+ 
+ 
+ @pytest.mark.parametrize("route", ["api_status", "fixture/api_response"])
+ async def test_metadata_before_first_print_frame_does_not_close_a_saved_job(printer, route):
+     p = printer(owner="spooler")
+     p._mqtt_registered = True
+     saved = PrintAccounting(accounting_owner="external", filename="sample.gcode", current_spool=1)
+     saved.observe(600)
+     printaccount.save_active(p.id, saved)
+     p.status = {"PrintInfo": {}}
+     await p._check_print_transition()
+     assert printaccount.load_active(p.id).print_id == saved.print_id
+ 
+     async def frame(data):
+         payload = json.dumps({"method": 1001, "result": data}).encode()
+         await p._handle_mqtt_message(SimpleNamespace(topic="elegoo/fixture/" + route, payload=payload))
+ 
+     await frame({"software_version": {"ota_version": "?"}})
+     assert not p.can_change_accounting_owner()
+     assert not persistence.load_history() and not ledger.all_entries()
+     await frame({"print_status": {"state": "printing", "filename": "sample.gcode", "print_duration": 10}})
+     assert p._acct.print_id == saved.print_id
+     await sample(p, 9, 1000)
+     [entry] = persistence.load_history()
+     assert entry["id"] == saved.print_id and not ledger.all_entries()
+diff --git a/tests/test_review_hardening.py b/tests/test_review_hardening.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_review_hardening.py
+@@ -0,0 +1,127 @@
++"""Regression checks against the actual patched modules and temporary persistence."""
++import copy
++import json
++
++import pytest
++
++import firmware
++import ledger
++import persistence
++import printaccount
++
++
++@pytest.fixture
++def record(tmp_path, monkeypatch):
++    monkeypatch.setattr(persistence, "DATA_DIR", tmp_path)
++    acct = printaccount.PrintAccounting(accounting_owner="external", current_spool=1)
++    acct.observe(100)
++    acct.switch_spool(2)
++    acct.observe(150)
++    return acct.to_dict()
++
++
++def load(record):
++    printaccount._file().write_text(json.dumps({"fixture": record}))
++    return printaccount.load_active("fixture")
++
++
++def test_version_and_legacy(record):
++    assert record["schema_version"] == 1
++    assert load(record).finish() == {1: 100.0, 2: 50.0}
++    old = copy.deepcopy(record)
++    old.pop("schema_version")
++    assert load(old).accounting_owner == "external"
++    old.pop("accounting_owner")
++    assert load(old).accounting_owner == "spooler"
++
++
++@pytest.mark.parametrize("value", [float("nan"), float("inf"), -1, True, "2", 10**400])
++def test_bad_counters(record, value):
++    record["carry_mm"] = value
++    with pytest.raises(ValueError):
++        load(record)
++
++
++@pytest.mark.parametrize("field", ["accounting_owner", "per_spool", "snapshot_mm"])
++def test_missing_fields(record, field):
++    record.pop(field)
++    with pytest.raises(ValueError):
++        load(record)
++
++
++def test_partial_legacy(record):
++    with pytest.raises(ValueError):
++        load({"print_id": "fixture"})
++
++
++def test_duplicate_ownership(record):
++    raw = json.dumps({"fixture": record}).replace(
++        '"accounting_owner": "external"', '"accounting_owner": "external", "accounting_owner": "spooler"')
++    printaccount._file().write_text(raw)
++    with pytest.raises(ValueError):
++        printaccount.load_active("fixture")
++
++
++def test_inconsistent_shares(record):
++    record["per_spool"][0][1] += 5
++    with pytest.raises(ValueError):
++        load(record)
++
++
++def test_duplicate_spool(record):
++    record["per_spool"].append([1, 0])
++    with pytest.raises(ValueError):
++        load(record)
++
++
++@pytest.mark.parametrize("value", [-1, float("inf"), float("nan"), True])
++def test_bad_samples(value):
++    acct = printaccount.PrintAccounting()
++    acct.observe(150)
++    acct.observe(value)
++    assert acct.total_mm() == 150
++
++
++@pytest.mark.parametrize("value", [None, "", "  ", "?", " ? ", True, 123, {}, []])
++def test_firmware_types(value):
++    assert firmware.reported_version(value) is None
++    assert firmware.reported_version(" V2.0 ") == "V2.0"
++
++
++@pytest.fixture
++def row(tmp_path, monkeypatch):
++    monkeypatch.setattr(persistence, "DATA_DIR", tmp_path)
++    ledger.add("sample", "fixture", 1, 1.5, 100, now=1000)
++    return ledger.all_entries()[0]
++
++
++@pytest.mark.parametrize("field,value", [
++    ("grams", float("nan")), ("grams", -1), ("mm", True), ("attempts", -1),
++    ("next_try_at", "1"), ("spool_id", True), ("id", "wrong:1"), ("note", {}),
++])
++def test_invalid_ledger_rows(row, field, value):
++    row[field] = value
++    raw = json.dumps([row])
++    ledger._file().write_text(raw)
++    assert ledger.has_unsettled("fixture")
++    with pytest.raises(ValueError):
++        ledger.all_entries()
++    with pytest.raises(ValueError):
++        ledger.add("another", "fixture", 1, 1, 100)
++    assert ledger._file().read_text() == raw
++
++
++def test_duplicate_ledger_rows(row):
++    with pytest.raises(ValueError):
++        ledger.parse_ledger(json.dumps([row, row]))
++
++
++def test_duplicate_ledger_keys(row):
++    raw = json.dumps([row]).replace('"grams": 1.5', '"grams": 1.5, "grams": 9')
++    with pytest.raises(ValueError):
++        ledger.parse_ledger(raw)
++
++
++def test_late_assignment(row):
++    row.update(id="sample:none", spool_id=42)
++    assert ledger.parse_ledger(json.dumps([row])) == [row]

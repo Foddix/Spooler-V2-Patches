@@ -1,7 +1,7 @@
-name: Private patch verification
+name: Patch verification
 on:
   push:
-    branches: [main]
+    branches: [main, 'review/**']
     paths-ignore: ['**.md']
   workflow_dispatch:
 permissions:
@@ -32,6 +32,10 @@ jobs:
           python review.py reverse source
           test -z "$(git -C source status --porcelain)"
           python review.py apply source
+      - name: Apply supplemental hardening candidate
+        run: |
+          git -C source apply --index --check --whitespace=error ../patches/hardening-review.patch
+          git -C source apply --index --whitespace=error ../patches/hardening-review.patch
       - name: Test the backend on synthetic records
         working-directory: source
         run: |
