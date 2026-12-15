@@ -1,6 +1,6 @@
 # Spooler V2 Patches
 
-**Experimental source patch for private, offline review.** This project
+**Experimental source patch for offline evaluation.** This project
 adds three changes to [Spooler](https://github.com/spooler-v2/spooler-v2/tree/6d68565a2a367c856c5a065a0552f91b8c1abe17).
 It targets one exact revision. It has not been installed on a printer or a
 production Spooler service.
@@ -62,5 +62,7 @@ unvalidated.
 - [Attribution and Corresponding Source](NOTICE.md) · [AGPL version 3](LICENSE)
 
 The pinned upstream source plus this patch form the modified program.
-The private source link must work for every remote user before permitting
-network use. No public release or upstream submission has been authorized.
+The original review tag was tested privately. Its source link now points
+to the public review snapshot. Verify access to the complete Corresponding
+Source for every remote user before permitting network use. No upstream
+submission or production deployment has been made.

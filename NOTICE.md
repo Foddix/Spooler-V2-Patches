@@ -26,8 +26,8 @@ the modified footer links here. This delivery contains only source changes.
 
 Before allowing anyone to interact remotely with a modified service,
 provide every such user a prominent, working offer of the complete
-Corresponding Source at no charge using ordinary network access. A private
-link works only for recipients who can actually access it. Verify the link,
+Corresponding Source at no charge using ordinary network access. The review
+snapshot was originally private and is now public. Verify the link,
 provide a complete matching source tree including build and installation
 scripts, and update the link if the revision or audience changes. Do not
 distribute containers or other object code on the strength of the patch

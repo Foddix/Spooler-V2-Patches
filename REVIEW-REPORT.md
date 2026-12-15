@@ -1,15 +1,22 @@
-# Private review report · Spooler V2 Patches
+# Spooler V2 Patches review report
 
-2026-12-15 · **Offline review passed. Production use and public release remain unapproved.**
+2026-12-15 · **Offline review passed. Production use remains unvalidated.**
+
+The maintainer subsequently authorized public access to the existing repository,
+its history and this report. The original review took place privately. The
+experimental tag retains the reviewed source and the original wording, including
+the footer's reference to private review. Its source ZIP matched all 14 reviewed
+files. The linked patch and corresponding upstream source are now public.
+Links to separate private intake records still require permission.
 
 ## Delivery and provenance
 
 - Created [Foddix/Spooler-V2-Patches](https://github.com/Foddix/Spooler-V2-Patches) as a private repository.
   Branch `main` starts with [`70dbd18fb3a55ac831b88b67438009ef9b6b0f73`](https://github.com/Foddix/Spooler-V2-Patches/commit/70dbd18fb3a55ac831b88b67438009ef9b6b0f73).
-  The [private experimental release](https://github.com/Foddix/Spooler-V2-Patches/releases/tag/v0.2.0-review.1)
+  The [experimental release](https://github.com/Foddix/Spooler-V2-Patches/releases/tag/v0.2.0-review.1)
   identifies the report revision and its full commit. Source only, no container or data bundle.
 - [Foddix/CC2-OTA-Protection](https://github.com/Foddix/CC2-OTA-Protection/blob/v0.2.0-experimental.1/REVIEW-REPORT.md)
-  has a separate private report. Its `main` release commit is
+  has a separate report. Its `main` release commit is
   `9f47dc59613e552d592f5301671e07cc2985fd68`.
 - Read [issue 2](https://github.com/Foddix/CC2-Camera-Tools-Private-Review/issues/2),
   [issue 3](https://github.com/Foddix/CC2-Camera-Tools-Private-Review/issues/3)
@@ -208,5 +215,5 @@ any authorized deployment, test recovery from interruption and reconcile
 both writers, including external held and queued amounts. Require actual
 receipt evidence for a controlled handover, hardware validation, independent
 review of security and privacy, license compliance for the intended
-audience, fresh upstream checks and explicit owner authorization. No public
-publication or upstream PR was performed.
+audience, fresh upstream checks and explicit owner authorization. No upstream
+PR was opened. The public release covers source and review materials only.
