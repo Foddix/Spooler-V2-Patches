@@ -745,7 +745,10 @@ new file mode 100644
 diff --git a/tests/test_base_transitions.py b/tests/test_base_transitions.py
 --- a/tests/test_base_transitions.py
 +++ b/tests/test_base_transitions.py
-@@ -669,14 +669,24 @@
+@@ -666,20 +666,30 @@
+     assert len(persistence.load_history()) == 1
+ 
+ 
 -@pytest.mark.asyncio
 -async def test_an_already_written_entry_is_not_appended_again(printer):
 -    from printaccount import save_active
@@ -784,3 +787,6 @@ diff --git a/tests/test_base_transitions.py b/tests/test_base_transitions.py
 +    assert load_active("pid1").print_id == saved.print_id
 +    assert finalization.load("pid1") is None
 +    assert not printer.can_change_accounting_owner()
+ 
+ 
+ @pytest.mark.asyncio
