@@ -10,12 +10,12 @@ diff --git a/printers/base.py b/printers/base.py
      update_history_entry,
  )
  from printers.protocol import decode_printinfo
-@@ -25,11 +25,12 @@
+@@ -25,11 +25,11 @@
  from push import load_notif_settings
  from snapshot import grab_jpeg
  import firmware
+-import ledger
 +import finalization
- import ledger
  import service
  import dataset
  import spaghetti
@@ -24,7 +24,7 @@ diff --git a/printers/base.py b/printers/base.py
  from spoolman import get_spool_density, last_spool_info
  
  log = logging.getLogger(__name__)
-@@ -371,7 +372,7 @@
+@@ -371,7 +371,7 @@
          self._acct: PrintAccounting | None = None
          self._transition_lock = asyncio.Lock()
          self._accounting_status_fresh = False
@@ -33,7 +33,7 @@ diff --git a/printers/base.py b/printers/base.py
          # (filename, monotonic_at, metadata) — one small cache read per new
          # filename / minute, never one per browser broadcast; the planned
          # grams and the slicer pauses both come out of it.
-@@ -735,7 +736,7 @@
+@@ -735,7 +735,7 @@
          """Only hand over an observed idle machine with no job in flight."""
          return (self.connected and self._machine_idle() and self._accounting_status_fresh
                  and (ignore_lock or not self._transition_lock.locked())
@@ -42,7 +42,7 @@ diff --git a/printers/base.py b/printers/base.py
                  and self._last_print_status in _END_STATUSES
                  and self._decoded_printinfo().get("Status") in _END_STATUSES
                  and self._acct is None and self._pending_job_id is None and self._pending_owner is None)
-@@ -889,7 +890,7 @@
+@@ -889,7 +889,7 @@
  
      def _save_accounting(self, force: bool = False) -> None:
          a = self._acct
@@ -51,7 +51,7 @@ diff --git a/printers/base.py b/printers/base.py
              return
          now = time.monotonic()
          if not force and now - self._acct_saved_at < 20 and abs(a.total_mm() - self._acct_saved_mm) < 50:
-@@ -938,6 +939,7 @@
+@@ -938,6 +938,7 @@
          loop = asyncio.get_running_loop()
          density = await loop.run_in_executor(None, get_spool_density, self.id)
          rows, used = self._spool_usage(saved, density)
@@ -59,7 +59,7 @@ diff --git a/printers/base.py b/printers/base.py
          if saved.filename or filament_mm > 0:
              filament_g = filament_mm_to_grams(filament_mm, density)
              reason = self.state_reason
-@@ -976,22 +978,11 @@
+@@ -976,22 +977,11 @@
                  entry["material"] = info["material"]
              if info.get("vendor"):
                  entry["vendor"] = info["vendor"]
@@ -87,7 +87,7 @@ diff --git a/printers/base.py b/printers/base.py
          log.info(f"[Printer {self.name}] A print ended while Spooler was stopped; recorded its last known filament use")
  
      def _spool_usage(self, acct: PrintAccounting, density: float) -> tuple[list, list]:
-@@ -1022,23 +1013,6 @@
+@@ -1022,23 +1012,6 @@
                  used.append({"id": spool_id, "g": grams})
          return rows, used
  
@@ -111,7 +111,7 @@ diff --git a/printers/base.py b/printers/base.py
      async def request_file_list(self) -> bool:
          from printers.protocol import CMD_LIST_FILES
          return await self.send_cmd(CMD_LIST_FILES, {"Url": "/", "IsDir": True})
-@@ -1529,27 +1503,46 @@
+@@ -1529,27 +1502,46 @@
                        data={"reason": self.standalone_fault, "priority": "high"})
  
      async def _check_print_transition(self) -> None:
@@ -173,7 +173,7 @@ diff --git a/printers/base.py b/printers/base.py
  
      async def _process_print_transition(self) -> None:
          pi = self._decoded_printinfo()
-@@ -1742,23 +1735,14 @@
+@@ -1742,23 +1734,14 @@
                      entry["vendor"] = info["vendor"]
                  # Last word before it's saved: a queue job adds its reference, project and note.
                  await state.publish_now("print_logging", printer_id=self.id, data={"entry": entry})
