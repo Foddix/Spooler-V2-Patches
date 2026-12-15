@@ -742,3 +742,45 @@ new file mode 100644
 +    path = persistence.DATA_DIR / "baseline.zip"
 +    manifest = backup.create_backup_zip(path)
 +    assert all(row["name"] != "finalizing_prints.json" for row in manifest["files"])
+diff --git a/tests/test_base_transitions.py b/tests/test_base_transitions.py
+--- a/tests/test_base_transitions.py
++++ b/tests/test_base_transitions.py
+@@ -669,14 +669,24 @@
+-@pytest.mark.asyncio
+-async def test_an_already_written_entry_is_not_appended_again(printer):
+-    from printaccount import save_active
+-    saved = PrintAccounting(filename="a.gcode", started_at=time.time() - 600)
+-    saved.observe(250)
+-    save_active("pid1", saved)
+-    persistence.append_history({"id": saved.print_id, "filename": "a.gcode", "filament_mm": 250.0})
+-    printer._last_print_status = None
+-    _set_status(printer, 9, TotalExtrusion=400, Filename="a.gcode", PrintTime=300)
+-    await printer._check_print_transition()
+-
+-    # A crash between the append and clear_active() leaves this exact state; the
+-    # retry must not write the print twice.
+-    assert len(persistence.load_history()) == 1
++@pytest.mark.asyncio
++async def test_an_already_written_entry_is_not_appended_again(printer):
++    import finalization
++    import ledger
++    from printaccount import load_active, save_active
++    saved = PrintAccounting(filename="a.gcode", started_at=time.time() - 600)
++    saved.observe(250)
++    save_active("pid1", saved)
++    persistence.append_history({"id": saved.print_id, "filename": "a.gcode", "filament_mm": 250.0})
++    printer._last_print_status = None
++    _set_status(printer, 9, TotalExtrusion=400, Filename="a.gcode", PrintTime=300)
++    history_before = persistence.load_history()
++    ledger_before = ledger.all_entries()
++    with pytest.raises(ValueError, match="History already exists without a journal"):
++        await printer._check_print_transition()
++
++    # A crash between the append and clear_active() leaves this exact state; the
++    # retry must not write the print twice or guess which other effects ran.
++    assert len(persistence.load_history()) == 1
++    assert persistence.load_history() == history_before
++    assert ledger.all_entries() == ledger_before
++    assert load_active("pid1").print_id == saved.print_id
++    assert finalization.load("pid1") is None
++    assert not printer.can_change_accounting_owner()

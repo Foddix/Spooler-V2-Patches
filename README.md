@@ -123,3 +123,7 @@ Portable backup/restore refuses a pending or damaged local finalization journal.
 A settled journal is intentionally excluded from portable backups; for disaster
 recovery stop the service and reconcile all local and remote accounting first.
 This guard does not make live snapshots of every other writer transactional.
+
+Legacy partial jobs with existing history but no journal deliberately require
+manual reconciliation; do not delete the active record to silence the error.
+See [qualification checklist](docs/QUALIFICATION.md) before any deployment.

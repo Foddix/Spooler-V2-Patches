@@ -272,3 +272,17 @@ against journal preparation and replay, refusing pending or damaged journals.
 Three regression tests cover pending, corrupt and settled states. It does not
 make the existing network ledger sender or every other storage writer part of
 a global backup transaction. The new CI run must qualify this change.
+
+## Legacy partial completion contract — 2026-12-15
+
+Run [49444349502](https://github.com/Foddix/Spooler-V2-Patches/actions/runs/49444349502)
+passed patch application, seven wrapper tests, Ruff and Mypy (65 files).
+Backend: 1,959 passed, one failed, two warnings. The sole failing test expected
+silent recovery of a pre-journal history entry. That entry cannot establish
+whether maintenance or inventory effects already ran. The candidate deliberately
+fails closed instead of guessing. The regression retains the original no-duplicate
+assertion and additionally requires unchanged history and ledger, retained active
+identity, no fabricated journal and blocked handover. This is a compatibility
+change requiring operator reconciliation, not automatic legacy recovery.
+Pending MQTT owner tasks remain unresolved. Frontend and container steps did not
+run after the backend failure. The revised test requires fresh CI.
