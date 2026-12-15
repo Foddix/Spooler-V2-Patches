@@ -1,0 +1,2144 @@
+diff --git a/docs/external-api.md b/docs/external-api.md
+index cc7b416..199f6b7 100644
+--- a/docs/external-api.md
++++ b/docs/external-api.md
+@@ -185,4 +185,9 @@ chosen from the length of the period; `series` has one entry per bucket includin
+ ### `GET /printers`
+ 
++With `?include=accounting` each visible item also includes `accounting_owner` (`spooler` or `external` for new jobs),
++`active_accounting_owner` (null when no tracked job). Ports stay private. History items carry the owner captured at job start or null
++for older records. External ownership does not prove successful delivery.
++Only the management WebSocket can change these options.
++
+ Your printers: `id`, `name`, `type` (`cc1`, `cc2`, `prusa`, `moonraker`), `connected` and `state`. No addresses or
+ access codes. While a printer is disconnected, `offline_reason` says why as a short code — `refused`, `timeout`,
+diff --git a/firmware.py b/firmware.py
+index ea10f7f..c171c1d 100644
+--- a/firmware.py
++++ b/firmware.py
+@@ -25,6 +25,12 @@ def _load() -> dict:
+ 
+ 
++def reported_version(version) -> str | None:
++    """Keep the original case for display and suppress missing readings."""
++    value = str(version or "").strip()
++    return None if value in ("", "?") else value
++
++
+ def _norm(version) -> str:
+-    return str(version or "").strip().lower()
++    return (reported_version(version) or "").lower()
+ 
+ 
+@@ -44,4 +50,6 @@ def is_tested(printer_type: str, version) -> bool | None:
+ def note_for(printer_type: str, version) -> str | None:
+     v = _norm(version)
++    if not v:
++        return None
+     notes = _entry(printer_type).get("notes") or {}
+     for pattern, text in notes.items():
+@@ -59,5 +67,5 @@ def _seen_file():
+ def last_seen(printer_id: str) -> str | None:
+     try:
+-        return (json.loads(_seen_file().read_text()) or {}).get(printer_id)
++        return reported_version((json.loads(_seen_file().read_text()) or {}).get(printer_id))
+     except Exception:
+         return None
+@@ -65,4 +73,7 @@ def last_seen(printer_id: str) -> str | None:
+ 
+ def remember(printer_id: str, version: str) -> None:
++    known = reported_version(version)
++    if known is None:
++        return
+     try:
+         data = json.loads(_seen_file().read_text())
+@@ -71,4 +82,4 @@ def remember(printer_id: str, version: str) -> None:
+     except Exception:
+         data = {}
+-    data[printer_id] = version
++    data[printer_id] = known
+     persistence._atomic_write(_seen_file(), json.dumps(data))
+diff --git a/http_external.py b/http_external.py
+index 8fe3732..ec4d76f 100644
+--- a/http_external.py
++++ b/http_external.py
+@@ -363,4 +363,8 @@ class ExternalRoutesMixin(HandlerBase):
+                     "id": p.id, "name": p.name, "type": p.printer_type,
+                     "connected": p.connected, "state": d.get("state"),
++                    **({
++                        "accounting_owner": d.get("accounting_owner", "spooler"),
++                        "active_accounting_owner": d.get("active_accounting_owner"),
++                    } if one("include") == "accounting" else {}),
+                     "offline_reason": d.get("offline_reason"),
+                     "offline_since": d.get("offline_since"),
+diff --git a/ledger.py b/ledger.py
+index c181ed5..1000741 100644
+--- a/ledger.py
++++ b/ledger.py
+@@ -39,12 +39,37 @@ def _file():
+ 
+ 
+-def _load() -> list:
++def _read_entries() -> list:
++    """Absence is normal on first use. Never replace a damaged ledger with a new one."""
+     try:
+         data = json.loads(_file().read_text())
+-        return data if isinstance(data, list) else []
+-    except Exception:
++    except FileNotFoundError:
++        return []
++    if not isinstance(data, list) or any(
++        not isinstance(row, dict) or not isinstance(row.get("printer_id"), str)
++        or not row["printer_id"] or row.get("status") not in STATUSES
++        or not isinstance(row.get("id"), str) or not row["id"] for row in data
++    ):
++        raise ValueError("Invalid deduction ledger. Restore a verified backup before continuing.")
++    return data
++
++
++def _load() -> list:
++    try:
++        return _read_entries()
++    except (OSError, ValueError):
++        log.error("Cannot read the deduction ledger. Check permissions and restore a verified backup.")
+         return []
+ 
+ 
++def has_unsettled(printer_id: str) -> bool:
++    """Reject handover unless there is positive evidence the old queue is clear."""
++    try:
++        with _lock:
++            return any(row["printer_id"] == printer_id and row["status"] in UNSENT
++                       for row in _read_entries())
++    except (OSError, ValueError):
++        return True
++
++
+ def _save(entries: list) -> None:
+     persistence._atomic_write(_file(), json.dumps(entries, indent=2), mode=0o600)
+@@ -74,5 +99,5 @@ def add(history_id: str, printer_id: str, spool_id, grams: float, mm: float, *,
+     }
+     with _lock:
+-        entries = _load()
++        entries = _read_entries()
+         if any(e.get("id") == eid for e in entries):
+             return False
+diff --git a/persistence.py b/persistence.py
+index c298a2a..ea8f4dc 100644
+--- a/persistence.py
++++ b/persistence.py
+@@ -112,4 +112,6 @@ def save_printers(printers: dict) -> None:
+             "printer_type": p.printer_type,
+             "access_code":  p.access_code,
++            "accounting_owner": getattr(p, "accounting_owner", "spooler"),
++            **({"moonraker_port": p.moonraker_port} if p.printer_type == "moonraker" else {}),
+             "auto_light":   bool(getattr(p, "auto_light", False)),
+         }
+@@ -117,13 +119,19 @@ def save_printers(printers: dict) -> None:
+     ]
+     with _PRINTERS_LOCK:
+-        _atomic_write(PRINTERS_FILE, json.dumps(data, indent=2), mode=0o600)  # contains access_code
++        # mkstemp already creates mode 0600. No fallible chmod after commit.
++        _atomic_write(PRINTERS_FILE, json.dumps(data, indent=2))
+ 
+ 
+-def load_printers() -> list:
+-    if not PRINTERS_FILE.exists():
+-        return []
++def load_printers(*, strict: bool = False) -> list:
+     try:
+-        return json.loads(PRINTERS_FILE.read_text())
+-    except Exception:
++        data = json.loads(PRINTERS_FILE.read_text())
++        if not isinstance(data, list):
++            raise ValueError("Invalid printer list")
++        return data
++    except FileNotFoundError:
++        return []
++    except (ValueError, OSError):
++        if strict:
++            raise ValueError("Cannot load saved printers. Repair the configuration before startup.") from None
+         return []
+ 
+diff --git a/printaccount.py b/printaccount.py
+index 671ea46..2ded4da 100644
+--- a/printaccount.py
++++ b/printaccount.py
+@@ -20,4 +20,5 @@ import uuid
+ 
+ import persistence
++from printer_options import accounting_owner as validate_owner
+ 
+ # A counter reset starts again from (near) zero: the figure falls below half of
+@@ -34,5 +35,6 @@ class PrintAccounting:
+     def __init__(self, print_id: str | None = None, current_spool=None, start_spool=None,
+                  filename: str = "", started_at: float | None = None, job_id: str | None = None,
+-                 owner: str | None = None):
++                 owner: str | None = None, accounting_owner: str = "spooler"):
++        self._accounting_owner = validate_owner(accounting_owner)
+         self.print_id = print_id or uuid.uuid4().hex
+         self.job_id = job_id                  # the queue job that started this print, when there is one
+@@ -50,4 +52,9 @@ class PrintAccounting:
+     # ── numbers ──────────────────────────────────────────────────────────────
+ 
++    @property
++    def accounting_owner(self) -> str:
++        """Frozen at job start, independent of the person who submitted it."""
++        return self._accounting_owner
++
+     def total_mm(self) -> float:
+         return self.carry_mm + self.last_raw_mm
+@@ -120,4 +127,5 @@ class PrintAccounting:
+         return {
+             "print_id": self.print_id, "job_id": self.job_id, "owner": self.owner,
++            "accounting_owner": self.accounting_owner,
+             "current_spool": self.current_spool, "start_spool": self.start_spool,
+             "filename": self.filename, "started_at": self.started_at, "carry_mm": self.carry_mm,
+@@ -129,5 +137,6 @@ class PrintAccounting:
+     def from_dict(cls, d: dict) -> "PrintAccounting":
+         a = cls(d.get("print_id"), d.get("current_spool"), d.get("start_spool"),
+-                d.get("filename", ""), d.get("started_at"), d.get("job_id"), d.get("owner"))
++                d.get("filename", ""), d.get("started_at"), d.get("job_id"), d.get("owner"),
++                d.get("accounting_owner", "spooler"))
+         a.carry_mm = float(d.get("carry_mm") or 0)
+         a.last_raw_mm = float(d.get("last_raw_mm") or 0)
+@@ -147,7 +156,11 @@ def _load_all() -> dict:
+     try:
+         data = json.loads(_file().read_text())
+-        return data if isinstance(data, dict) else {}
+-    except Exception:
++    except FileNotFoundError:
+         return {}
++    except ValueError:
++        raise ValueError("Invalid active accounting file. Restore a verified backup before continuing.") from None
++    if not isinstance(data, dict):
++        raise ValueError("Invalid active accounting file. Restore a verified backup before continuing.")
++    return data
+ 
+ 
+@@ -160,11 +173,16 @@ def save_active(printer_id: str, acct: PrintAccounting) -> None:
+ 
+ def load_active(printer_id: str) -> PrintAccounting | None:
+-    d = _load_all().get(printer_id)
+-    if not isinstance(d, dict):
++    data = _load_all()
++    if printer_id not in data:
+         return None
++    # Treating a damaged record as absent would silently adopt this job under
++    # today's owner and could cause a second debit after a restart.
++    record = data[printer_id]
++    if not isinstance(record, dict) or not isinstance(record.get("print_id"), str) or not record["print_id"]:
++        raise ValueError("Invalid active accounting record. Restore a verified backup before continuing.")
+     try:
+-        return PrintAccounting.from_dict(d)
+-    except Exception:
+-        return None
++        return PrintAccounting.from_dict(record)
++    except (AttributeError, TypeError, ValueError, OverflowError):
++        raise ValueError("Invalid active accounting record. Restore a verified backup before continuing.") from None
+ 
+ 
+diff --git a/printer_options.py b/printer_options.py
+new file mode 100755
+index 0000000..d37d914
+--- /dev/null
++++ b/printer_options.py
+@@ -0,0 +1,54 @@
++"""Shared validation for saved settings and browser updates."""
++import ipaddress
++import re
++
++DEFAULT_PORT = 7125
++DEFAULT_ACCOUNTING = "spooler"
++_LABEL = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
++
++
++def accounting_owner(value: object) -> str:
++    if not isinstance(value, str) or value not in ("spooler", "external"):
++        raise ValueError("Accounting owner must be spooler or external")
++    return value
++
++
++def moonraker_port(value: object) -> int:
++    if type(value) is not int or not 1 <= value <= 65535:
++        raise ValueError("Moonraker port must be an integer from 1 to 65535")
++    return value
++
++
++def canonical_host(host: str) -> str:
++    if not isinstance(host, str) or not host or "%" in host:
++        raise ValueError("Invalid host (scoped IPv6 is unsupported)")
++    try:
++        return str(ipaddress.ip_address(host))
++    except ValueError:
++        # Keep bare LAN names, reject embedded credentials, ports and paths.
++        if (len(host) > 253 or not all(_LABEL.fullmatch(s) for s in host.split("."))
++                or re.fullmatch(r"[0-9.]+", host)):
++            raise ValueError("Invalid host") from None
++        return host.lower()
++
++
++def moonraker_url(host: str, port: int = DEFAULT_PORT) -> str:
++    host = canonical_host(host)
++    authority = f"[{host}]" if ":" in host else host
++    return f"http://{authority}:{moonraker_port(port)}"
++
++
++def configure(printer, values: dict) -> None:
++    """Apply validated settings only to a new or staged instance."""
++    owner = accounting_owner(values.get("accounting_owner", printer.accounting_owner))
++    if printer.printer_type == "moonraker":
++        printer.ip = canonical_host(printer.ip)
++        printer.moonraker_port = moonraker_port(values.get("moonraker_port", printer.moonraker_port))
++    elif "moonraker_port" in values:
++        raise ValueError("HTTP port applies only to Moonraker")
++    printer.accounting_owner = owner
++
++
++def endpoint(printer) -> tuple:
++    """Different protocols and separate proxy ports may share a host."""
++    return printer.printer_type, printer.ip.lower(), getattr(printer, "moonraker_port", None)
+diff --git a/printers/base.py b/printers/base.py
+index a8f0b4c..f3bbd09 100644
+--- a/printers/base.py
++++ b/printers/base.py
+@@ -337,4 +337,5 @@ class PrinterConnection:
+         self.printer_type = printer_type
+         self.access_code  = access_code
++        self.accounting_owner = "spooler"
+         # The class set is the default; a connection may narrow or extend it
+         # after it knows the firmware, so capabilities are per connection.
+@@ -364,9 +365,12 @@ class PrinterConnection:
+         # delayed offline notice is suppressed until this moment.
+         self._expected_offline_until: float = 0.0
+-        self._last_print_status = None
++        self._last_print_status: int | None = None
+         self._print_start_time: float | None = None
+         # Filament bookkeeping for the print in progress (None between prints);
+         # saved to disk so a Spooler restart mid-print neither loses nor repeats it.
+         self._acct: PrintAccounting | None = None
++        self._transition_lock = asyncio.Lock()
++        self._accounting_status_fresh = False
++        self._pending_ledger: tuple[PrintAccounting, list, int] | None = None
+         # (filename, monotonic_at, metadata) — one small cache read per new
+         # filename / minute, never one per browser broadcast; the planned
+@@ -508,4 +512,7 @@ class PrinterConnection:
+             "name":            self.name,
+             "printer_type":    self.printer_type,
++            "accounting_owner": self.accounting_owner,
++            "active_accounting_owner": self._acct.accounting_owner if self._acct else None,
++            "moonraker_port": getattr(self, "moonraker_port", None),
+             "has_access_code": bool(self.access_code),
+             "mainboard_id":    self.mainboard_id,
+@@ -655,4 +662,5 @@ class PrinterConnection:
+         the exception's message stays out of it (it can name the address). The
+         outage start is kept for the whole outage, so retries do not move it."""
++        self._accounting_status_fresh = False
+         reason = reason if reason in OFFLINE_REASONS else "error"
+         if self.offline_since is None:
+@@ -662,4 +670,5 @@ class PrinterConnection:
+     def _mark_online(self) -> None:
+         """A connection succeeded: the previous outage's reason no longer applies."""
++        self._accounting_status_fresh = False
+         self.offline_reason = None
+         self.offline_since = None
+@@ -723,4 +732,13 @@ class PrinterConnection:
+     # ── Per-print filament accounting (T22) ────────────────────────────────────
+ 
++    def can_change_accounting_owner(self, *, ignore_lock: bool = False) -> bool:
++        """Only hand over an observed idle machine with no job in flight."""
++        return (self.connected and self._machine_idle() and self._accounting_status_fresh
++                and (ignore_lock or not self._transition_lock.locked())
++                and self._pending_ledger is None
++                and self._last_print_status in _END_STATUSES
++                and self._decoded_printinfo().get("Status") in _END_STATUSES
++                and self._acct is None and self._pending_job_id is None and self._pending_owner is None)
++
+     def _tray_spool(self):
+         """The Spoolman spool linked to the active Canvas/AMS slot, or None."""
+@@ -917,9 +935,8 @@ class PrinterConnection:
+         "error" or "cancelled"); `print_time` is only passed when the printer
+         still reports that print's own figure."""
+-        per = saved.finish()
+         filament_mm = saved.total_mm()
+         loop = asyncio.get_running_loop()
+         density = await loop.run_in_executor(None, get_spool_density, self.id)
+-        entry: dict | None = None
++        rows, used = self._spool_usage(saved, density)
+         if saved.filename or filament_mm > 0:
+             filament_g = filament_mm_to_grams(filament_mm, density)
+@@ -945,4 +962,6 @@ class PrinterConnection:
+                 "initiated_by": reason["initiated_by"] if reason else None,
+                 "owner":        saved.owner,
++                "accounting_owner": saved.accounting_owner,
++                "spools":       used,
+                 "queue_job_id": saved.job_id,
+                 "pauses":       [],
+@@ -960,5 +979,6 @@ class PrinterConnection:
+             # A crash between the append and clear_active() leaves this entry in
+             # place; the retry must not append the same print twice.
+-            if not any(e.get("id") == saved.print_id for e in load_history()):
++            history = await asyncio.to_thread(load_history)
++            if not any(e.get("id") == saved.print_id for e in history):
+                 # The queue labels it from its own job id, like any other entry.
+                 await state.publish_now("print_logging", printer_id=self.id, data={"entry": entry})
+@@ -967,24 +987,18 @@ class PrinterConnection:
+                               data={"print_id": entry["id"]})
+                 await state.broadcast_to_browsers({"type": "history_entry", "entry": entry})
+-            if print_time > 0:
+-                # It was still a print: count it toward the maintenance intervals.
+-                service.add_print_time(self.id, print_time)
+-                self._announce_service_due()
+-        used = await self._record_deductions(saved, per, density, note="The print ended while Spooler was not running; "
+-                                                              "this is the amount seen before it stopped.")
+-        if entry is not None and used:
+-            await loop.run_in_executor(None, update_history_entry, entry["id"], {"spools": used})
+-            state.publish("print_record_changed", printer_id=self.id,
+-                          data={"print_id": entry["id"]})
++                if print_time > 0:
++                    service.add_print_time(self.id, print_time)
++                    self._announce_service_due()
++        await self._record_deductions(saved, rows, note="The print ended while Spooler was not running; "
++                                                       "this is the amount seen before it stopped.")
+         clear_active(self.id)
+         log.info(f"[Printer {self.name}] A print ended while Spooler was stopped; recorded its last known filament use")
+ 
+-    async def _record_deductions(self, acct: PrintAccounting, per: dict, density: float,
+-                                 note: str | None = None) -> list:
+-        """Write what a print used into the ledger (pending), never sending
+-        anything from here. Returns [{"id": spool, "g": grams}] for the history."""
+-        if not is_enabled("spoolman"):
+-            return []
+-        loop = asyncio.get_running_loop()
++    def _spool_usage(self, acct: PrintAccounting, density: float) -> tuple[list, list]:
++        """Keep known spool usage with the first history write, even if an
++        external service handles billing. Usage is not a delivery receipt."""
++        per = acct.finish()
++        if acct.accounting_owner == "spooler" and not is_enabled("spoolman"):
++            return [], []
+         info = last_spool_info(self.id)
+         status = info.get("status")
+@@ -1007,4 +1021,11 @@ class PrinterConnection:
+             if spool_id is not None and st == "pending":
+                 used.append({"id": spool_id, "g": grams})
++        return rows, used
++
++    async def _record_deductions(self, acct: PrintAccounting, rows: list,
++                                 note: str | None = None) -> None:
++        """Gate new entries only. Retrying previous jobs remains the sender's job."""
++        if acct.accounting_owner != "spooler" or not rows or not is_enabled("spoolman"):
++            return
+ 
+         def write():
+@@ -1012,5 +1033,5 @@ class PrinterConnection:
+                 ledger.add(acct.print_id, self.id, spool_id, grams, mm, status=st, reason=reason,
+                            location=self.name, note=note)
+-        await loop.run_in_executor(None, write)
++        await asyncio.to_thread(write)
+         if any(r[3] == "pending" for r in rows):
+             ledger.kick()
+@@ -1018,5 +1039,4 @@ class PrinterConnection:
+             log.info(f"[Ledger] {self.name}: {mm:.0f} mm / {grams} g -> "
+                   f"{('spool ' + str(spool_id)) if spool_id is not None else 'unknown spool'} ({st})")
+-        return used
+ 
+     async def request_file_list(self) -> bool:
+@@ -1364,6 +1384,5 @@ class PrinterConnection:
+     def firmware_version(self) -> str | None:
+         """The printer's firmware/software version as it reports it, if it does."""
+-        v = (self.attrs or {}).get("FirmwareVersion")
+-        return str(v) if v else None
++        return firmware.reported_version((self.attrs or {}).get("FirmwareVersion"))
+ 
+     def _note_firmware(self) -> None:
+@@ -1511,6 +1530,32 @@ class PrinterConnection:
+ 
+     async def _check_print_transition(self) -> None:
++        # A poll and a pushed status can both observe completion while the
++        # first writer is awaiting I/O. Serialize each printer independently.
++        async with self._transition_lock:
++            if self._pending_ledger is not None:
++                await self._finish_saved_print()
++            await self._process_print_transition()
++
++    async def _finish_saved_print(self) -> None:
++        # A ledger write can fail after the history append. Retry only the
++        # idempotent debit step on the next sample. After a process restart
++        # the saved active print takes the normal orphan recovery path.
++        if self._pending_ledger is None:
++            return
++        acct, rows, end_status = self._pending_ledger
++        await self._record_deductions(acct, rows)
++        clear_active(self.id)
++        self._pending_ledger = None
++        self._last_print_status = end_status
++        self._acct = None
++        self._current_print_owner = None
++        self._max_total_layer = self._max_current_layer = 0
++
++    async def _process_print_transition(self) -> None:
+         pi = self._decoded_printinfo()
+         cur_status = pi.get("Status")
++        # A partial or unrecognised sample cannot end a saved job or prove idle.
++        if type(cur_status) is not int or cur_status not in ACTIVE_STATUSES | PAUSED_STATUSES | _END_STATUSES:
++            return
+         # A CC1 starting a print with auto-leveling reports "no print" (0) for a
+         # moment between leveling and homing, while its machine mode (CurrentStatus)
+@@ -1541,5 +1586,5 @@ class PrinterConnection:
+         first_status = self._last_print_status is None
+         now_active = cur_status in ACTIVE_STATUSES or cur_status in PAUSED_STATUSES
+-        saved = load_active(self.id) if first_status else None
++        saved = await asyncio.to_thread(load_active, self.id) if first_status else None
+ 
+         if now_active:
+@@ -1566,4 +1611,5 @@ class PrinterConnection:
+                                       or saved.filename == pi.get("Filename")):
+                 self._acct = saved
++                self._current_print_owner = saved.owner
+                 self._print_start_time = saved.started_at
+                 log.info(f"[Printer {self.name}] Resumed filament accounting for the running print "
+@@ -1576,5 +1622,5 @@ class PrinterConnection:
+                     await self._flush_orphaned_accounting(saved, "cancelled")
+                 self._acct = PrintAccounting(current_spool=self._tray_spool(), filename=pi.get("Filename", ""),
+-                                             started_at=None)
++                                             started_at=None, accounting_owner=self.accounting_owner)
+                 self._print_start_time = None
+                 self._save_accounting(force=True)
+@@ -1601,5 +1647,5 @@ class PrinterConnection:
+             acct = PrintAccounting(current_spool=self._tray_spool(), filename=pi.get("Filename", ""),
+                                    started_at=self._print_start_time, job_id=job_id,
+-                                   owner=self._current_print_owner)
++                                   owner=self._current_print_owner, accounting_owner=self.accounting_owner)
+             self._acct = acct
+             state.publish("print_started", printer_id=self.id, printer=self.to_dict(),
+@@ -1632,5 +1678,5 @@ class PrinterConnection:
+             # The accounting knows the true total even if the printer's counter
+             # was reset during the print; the history should agree with it.
+-            acct = self._acct or PrintAccounting(current_spool=self._tray_spool())
++            acct = self._acct or PrintAccounting(current_spool=self._tray_spool(), accounting_owner=self.accounting_owner)
+             # CC2's closing figure for a stopped print can be the estimate for the
+             # whole file (129.8 g was booked for a print stopped after two minutes).
+@@ -1658,4 +1704,5 @@ class PrinterConnection:
+                 self.filament_density = density
+                 filament_g = filament_mm_to_grams(filament_mm, density)
++                rows, used = self._spool_usage(acct, density)
+                 end_state = "complete" if completed else ("error" if cur_status == 14 else "cancelled")
+                 # The accounting's id doubles as the history id, so a ledger entry
+@@ -1677,4 +1724,6 @@ class PrinterConnection:
+                     "initiated_by":  reason["initiated_by"] if reason else None,
+                     "owner":         self._current_print_owner,
++                    "accounting_owner": acct.accounting_owner,
++                    "spools":        used,
+                     "queue_job_id":  acct.job_id,
+                     "pauses":        list(self._current_print_pauses),
+@@ -1697,4 +1746,5 @@ class PrinterConnection:
+                 # The record is readable now; announce it after the write, not
+                 # at print_ended (where it is still the running one).
++                self._pending_ledger = (acct, rows, cur_status)
+                 state.publish("print_record_changed", printer_id=self.id,
+                               data={"print_id": entry["id"]})
+@@ -1707,18 +1757,7 @@ class PrinterConnection:
+                 extras_started = True
+                 asyncio.create_task(self._finish_print_extras(entry["id"]))
+-                if filament_mm > 0 or self._acct is not None:
+-                    per = acct.finish()
+-                    used = await self._record_deductions(acct, per, density)
+-                    if used:
+-                        await loop.run_in_executor(None, update_history_entry, entry["id"], {"spools": used})
+-                        state.publish("print_record_changed", printer_id=self.id,
+-                                      data={"print_id": entry["id"]})
+-                    clear_active(self.id)
+-            self._acct = None
+-            self._current_print_owner = None
+-            self._max_total_layer = 0
+-            self._max_current_layer = 0
+             if not extras_started:
+-                clear_active(self.id)
++                self._pending_ledger = (acct, [], cur_status)
++            await self._finish_saved_print()
+ 
+         if event == "end" and not extras_started:
+@@ -1726,2 +1765,3 @@ class PrinterConnection:
+ 
+         self._last_print_status = cur_status
++        self._accounting_status_fresh = True
+diff --git a/printers/cc2.py b/printers/cc2.py
+index 8af4820..ad85467 100644
+--- a/printers/cc2.py
++++ b/printers/cc2.py
+@@ -516,5 +516,5 @@ class CC2Connection(PrinterConnection):
+                 # carries fresh print_status, so transitions must be checked
+                 # here too or a print start/end seen only via polling is missed.
+-                await self._check_print_transition()
++                await self._check_cc2_transition(updates)
+                 await self._broadcast_state()
+             return
+@@ -550,7 +550,19 @@ class CC2Connection(PrinterConnection):
+         deep_merge(self._cc2_state, result)
+         self._apply_cc2_status()
+-        await self._check_print_transition()
++        await self._check_cc2_transition(result)
+         await self._broadcast_state()
+ 
++    async def _check_cc2_transition(self, frame: dict) -> None:
++        # Registration and firmware metadata can arrive before the first
++        # print state. The display's default "idle" cannot close a saved job.
++        if not self._accounting_status_fresh:
++            ps = frame.get("print_status")
++            ms = frame.get("machine_status")
++            known = isinstance(ps, dict) and ps.get("state") in (
++                "printing", "paused", "standby", "complete", "cancelled", "error")
++            if not known and not (isinstance(ms, dict) and ms.get("status") == 1):
++                return
++        await self._check_print_transition()
++
+     async def request_file_list(self) -> bool:
+         if not self._mqtt_registered:
+diff --git a/printers/moonraker.py b/printers/moonraker.py
+index 2e48e43..0550f6d 100644
+--- a/printers/moonraker.py
++++ b/printers/moonraker.py
+@@ -17,4 +17,5 @@ import urllib.request
+ import state
+ from printers.base import PrinterConnection, classify_offline_reason
++from printer_options import DEFAULT_PORT, moonraker_url
+ from uploads import UploadError, forward_timeout, post_multipart_file
+ from printers.protocol import CMD_PAUSE, CMD_RESUME, CMD_STOP
+@@ -65,5 +66,5 @@ class MoonrakerConnection(PrinterConnection):
+         super().__init__(printer_id, ip, name, mainboard_id,
+                          printer_type="moonraker", access_code=access_code)
+-        self._base = f"http://{self.ip}:7125"
++        self.moonraker_port = DEFAULT_PORT
+         self._expected_filament_mm = 0.0
+         self._expected_print_time_s = 0
+@@ -74,4 +75,8 @@ class MoonrakerConnection(PrinterConnection):
+     # ── HTTP helpers ──────────────────────────────────────────────────────────
+ 
++    @property
++    def _base(self):
++        return moonraker_url(self.ip, self.moonraker_port)
++
+     def _request(self, method: str, path: str, body: dict | None = None):
+         url = f"{self._base}{path}"
+@@ -79,5 +84,5 @@ class MoonrakerConnection(PrinterConnection):
+         req = urllib.request.Request(url, data=data, method=method)
+         if self.access_code:
+-            req.add_header("X-Api-Key", self.access_code)
++            req.add_unredirected_header("X-Api-Key", self.access_code)
+         if data:
+             req.add_header("Content-Type", "application/json")
+@@ -98,5 +103,5 @@ class MoonrakerConnection(PrinterConnection):
+ 
+     async def connect(self) -> None:
+-        log.info(f"[Printer {self.name}] Connecting to Moonraker at {self._base} …")
++        log.info("Connecting to Moonraker")
+         fail_streak = 0
+         while True:
+@@ -299,15 +304,16 @@ class MoonrakerConnection(PrinterConnection):
+         headers = {"X-Api-Key": self.access_code} if self.access_code else {}
+ 
++        host, port = self.ip, self.moonraker_port
++
+         def _send():
+-            return post_multipart_file(self.ip, 7125, "/server/files/upload", fields, "file",
++            return post_multipart_file(host, port, "/server/files/upload", fields, "file",
+                                        remote_name, local_path, headers=headers,
+                                        timeout=forward_timeout(size))
+         try:
+-            status, body = await loop.run_in_executor(None, _send)
++            status, _ = await loop.run_in_executor(None, _send)
+         except OSError as e:
+             raise UploadError(f"Could not reach the printer: {e}") from e
+         if status not in (200, 201):
+-            raise UploadError(f"Moonraker rejected the upload (HTTP {status}): "
+-                              f"{body.decode('utf-8', errors='replace')[:300]}")
++            raise UploadError(f"Moonraker rejected the upload (HTTP {status})")
+         return True
+ 
+diff --git a/prints.py b/prints.py
+index 9089335..cd858fb 100644
+--- a/prints.py
++++ b/prints.py
+@@ -72,4 +72,5 @@ def _running(printer) -> dict | None:
+         "filename": d.get("filename") or "",
+         "owner": ctx["owner"],
++        "accounting_owner": d.get("active_accounting_owner"),
+         "state": d.get("state"),
+         "end_state": None,
+@@ -102,4 +103,5 @@ def _finished(entry: dict) -> dict:
+         "filename": entry.get("filename") or "",
+         "owner": entry.get("owner"),
++        "accounting_owner": entry.get("accounting_owner"),
+         "state": "finished",
+         "end_state": entry.get("end_state"),
+diff --git a/server.py b/server.py
+index 4fbef79..d3633a0 100644
+--- a/server.py
++++ b/server.py
+@@ -75,4 +75,5 @@ from http_handler import run_http, run_https, set_ws_adopter
+ from persistence import DATA_DIR, cleanup_orphan_snapshots, load_printers, load_tray_map, migrate_history_ids
+ from printers import PRINTER_TYPES, make_printer
++from printer_options import configure, endpoint
+ from push import init_vapid
+ from ws_handler import browser_handler
+@@ -150,4 +151,27 @@ async def _service_daily() -> None:
+ 
+ 
++def saved_printers() -> dict:
++    """Validate all entries before scheduling any connection."""
++    result = {}
++    seen = set()
++    for entry in load_printers(strict=True):
++        if not isinstance(entry, dict):
++            raise ValueError("Invalid saved printer")
++        ptype = entry.get("printer_type", "cc1")
++        if not isinstance(ptype, str) or ptype not in PRINTER_TYPES:
++            raise ValueError("Unknown saved printer type")
++        if not all(isinstance(entry.get(k), str) and entry[k].strip() for k in ("id", "ip", "name")):
++            raise ValueError("Invalid saved printer identity")
++        pc = make_printer(ptype, entry["id"], entry["ip"], entry["name"],
++                          access_code=entry.get("access_code", ""))
++        configure(pc, entry)
++        if pc.id in result or endpoint(pc) in seen:
++            raise ValueError("Duplicate saved printer")
++        seen.add(endpoint(pc))
++        pc.auto_light = bool(entry.get("auto_light", False))
++        result[pc.id] = pc
++    return result
++
++
+ async def main() -> None:
+     diagnostics.install_log_capture()
+@@ -177,19 +201,6 @@ async def main() -> None:
+     uploads.remove_stale_uploads()
+ 
+-    # Load saved printers
+-    for entry in load_printers():
+-        ptype = entry.get("printer_type", "cc1")
+-        if ptype not in PRINTER_TYPES:
+-            log.warning(f"[Config] Skipping unknown printer type '{ptype}' for {entry.get('name')}")
+-            continue
+-        pc = make_printer(
+-            ptype,
+-            entry["id"],
+-            entry["ip"],
+-            entry["name"],
+-            access_code=entry.get("access_code", ""),
+-        )
+-        pc.auto_light = bool(entry.get("auto_light", False))
+-        state.printers[pc.id] = pc
++    state.printers.update(await asyncio.to_thread(saved_printers))
++    for pc in state.printers.values():
+         pc._task = asyncio.create_task(pc.start())
+     if state.printers:
+diff --git a/stats.py b/stats.py
+index dd4ccff..7744c4f 100644
+--- a/stats.py
++++ b/stats.py
+@@ -310,4 +310,5 @@ def public_entry(e: dict, base: str = "/api/external/v1", spool_index: dict | No
+         "cause": cause,
+         "print_time_s": _seconds(e),
++        "accounting_owner": e.get("accounting_owner"),
+         "filament_mm": round(float(e.get("filament_mm") or 0), 1),
+         "filament_m": round((e.get("filament_mm") or 0) / 1000, 3),
+diff --git a/tests/test_accounting_owner_candidate.py b/tests/test_accounting_owner_candidate.py
+new file mode 100755
+index 0000000..40466ec
+--- /dev/null
++++ b/tests/test_accounting_owner_candidate.py
+@@ -0,0 +1,266 @@
++"""Exercise the actual printer transitions against temporary state and a fake inventory."""
++import asyncio
++import json
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock
++
++import pytest
++
++import features
++import ledger
++import persistence
++import printaccount
++import prints
++import state
++from printaccount import PrintAccounting
++from printers import base
++from printers.cc1 import CC1Connection
++from printers.cc2 import CC2Connection
++from printers.moonraker import MoonrakerConnection
++from printers.prusa import PrusaConnection
++
++
++def test_saved_owner_snapshot():
++    acct = PrintAccounting(accounting_owner="external")
++    acct.observe(120)
++    restored = PrintAccounting.from_dict(acct.to_dict())
++    assert restored.accounting_owner == "external" and restored.total_mm() == 120
++    old = acct.to_dict()
++    old.pop("accounting_owner")
++    assert PrintAccounting.from_dict(old).accounting_owner == "spooler"
++
++
++def test_dynamic_moonraker_url():
++    p = MoonrakerConnection("fixture", "printer.invalid", "Fixture")
++    assert p._base == "http://printer.invalid:7125"
++    p.moonraker_port = 80
++    assert p._base == "http://printer.invalid:80"
++    p.ip = "2001:db8::1"
++    assert p._base == "http://[2001:db8::1]:80"
++
++
++@pytest.fixture
++def printer(monkeypatch):
++    features.set_enabled("spoolman", True)
++    monkeypatch.setattr(base, "get_spool_density", lambda _: 1.24)
++    monkeypatch.setattr(base, "last_spool_info", lambda _: {"status": "unreachable"})
++    monkeypatch.setattr(state, "broadcast_to_browsers", AsyncMock())
++    monkeypatch.setattr(ledger, "kick", Mock())
++
++    def make(key="fixture", owner="external"):
++        p = CC2Connection(key, "printer.invalid", "Fixture")
++        p.connected = True
++        p.accounting_owner = owner
++        p._finish_print_extras = AsyncMock()
++        p._auto_light = AsyncMock()
++        state.printers[key] = p
++        state.tray_map[key] = {"0": 1, "1": 2}
++        return p
++    return make
++
++
++async def sample(p, status, mm=0, tray=0, filename="sample.gcode"):
++    p.status = {"PrintInfo": {"Status": status, "TotalExtrusion": mm, "Filename": filename},
++                "canvas_info": {"active_tray_id": tray, "canvas_list": [{"canvas_id": 0}]}}
++    await p._check_print_transition()
++
++
++@pytest.mark.parametrize("enabled", [True, False])
++async def test_external_owner_creates_no_debit_but_keeps_usage_and_old_entries(printer, enabled):
++    p = printer()
++    features.set_enabled("spoolman", enabled)
++    for status in ("pending", "failed", "sending", "sent", "discarded"):
++        ledger.add(status, p.id, 1, 3, 1000, status=status)
++    before = ledger._file().read_bytes()
++    await sample(p, 0)
++    await sample(p, 13)
++    await sample(p, 13, 600)
++    assert p.to_dict()["filament_mm"] == 600
++    assert prints.current(p.id)["accounting_owner"] == "external"
++    assert p.to_dict()["active_accounting_owner"] == "external"
++    p._on_tray_change(2)
++    await sample(p, 9, 1600, tray=1)
++    [entry] = persistence.load_history()
++    assert entry["accounting_owner"] == "external" and entry["filament_mm"] == 1600
++    assert entry["spools"] == [{"id": 1, "g": 1.8}, {"id": 2, "g": 3.0}]
++    assert prints.get(entry["id"])["accounting_owner"] == "external"
++    assert p.to_dict()["active_accounting_owner"] is None
++    assert printaccount.load_active(p.id) is None
++    assert ledger._file().read_bytes() == before
++    ledger.kick.assert_not_called()
++
++
++@pytest.mark.parametrize("resume", [True, False])
++@pytest.mark.parametrize(("saved", "current"), [("external", "spooler"), ("spooler", "external")])
++async def test_restart_and_orphan_use_saved_ownership(printer, saved, current, resume):
++    p = printer(owner=saved)
++    await sample(p, 0)
++    p._pending_owner = "tester"
++    await sample(p, 13)
++    await sample(p, 13, 600)
++    print_id = p._acct.print_id
++    p.save_accounting_now()
++    q = printer(owner=current)
++    if resume:
++        await sample(q, 13, 800)
++        assert q.to_dict()["active_accounting_owner"] == saved
++    await sample(q, 9, 1000)
++    [entry] = persistence.load_history()
++    assert entry["id"] == print_id and entry["owner"] == "tester"
++    assert entry["accounting_owner"] == saved and entry["filament_mm"] == 1000
++    assert entry["spools"] == [{"id": 1, "g": 3.0}]
++    assert [row["history_id"] for row in ledger.all_entries()] == ([print_id] if saved == "spooler" else [])
++
++
++async def test_concurrent_end_notifications_and_independent_writers(printer):
++    external, local = printer(), printer("local", "spooler")
++    for p in (external, local):
++        await sample(p, 13, 600)
++    await asyncio.gather(*(sample(p, 9, 600) for p in (external, local, external, local)))
++    assert sorted(e["accounting_owner"] for e in persistence.load_history()) == ["external", "spooler"]
++    [row] = ledger.all_entries()
++    assert row["printer_id"] == local.id
++    # Fake external writer accounted once. Only the local job should also be delivered.
++    applied = [1.8]
++
++    def use(spool_id, grams):
++        applied.append(grams)
++        return {"outcome": "ok"}
++
++    assert ledger.process_due(use, None) == 1
++    assert ledger.process_due(use, None) == 0
++    assert applied == [1.8, 1.8]
++
++
++async def test_invalid_saved_owner_is_never_reinterpreted_as_local(printer):
++    p = printer(owner="spooler")
++    data = PrintAccounting(filename="sample.gcode").to_dict()
++    data["accounting_owner"] = "unrecognised"
++    raw = json.dumps({p.id: data})
++    printaccount._file().write_text(raw)
++    with pytest.raises(ValueError, match="accounting"):
++        await sample(p, 13, 600)
++    assert printaccount._file().read_text() == raw and not ledger.all_entries()
++
++
++async def test_handover_requires_observed_idle_and_no_pending_job(printer):
++    p = printer()
++    assert not p.can_change_accounting_owner()
++    await sample(p, 0)
++    assert p.can_change_accounting_owner()
++    async with p._transition_lock:
++        assert not p.can_change_accounting_owner()
++        assert p.can_change_accounting_owner(ignore_lock=True)
++    p._pending_job_id = "queued"
++    assert not p.can_change_accounting_owner()
++    await sample(p, 13)
++    assert not p.can_change_accounting_owner()
++    await sample(p, 6)
++    assert not p.can_change_accounting_owner()
++    await sample(p, 9, 1000)
++    assert p.can_change_accounting_owner()
++    p.connected = False
++    assert not p.can_change_accounting_owner()
++
++
++@pytest.mark.parametrize("adapter", [CC1Connection, CC2Connection, MoonrakerConnection, PrusaConnection])
++async def test_handover_needs_fresh_idle_after_reconnect(adapter):
++    p = adapter("fixture", "printer.invalid", "Fixture")
++    p.connected = True
++    await sample(p, 0)
++    assert p.can_change_accounting_owner()
++    p.connected = False
++    p._mark_offline("silent")
++    p.connected = True
++    p._mark_online()
++    assert not p.can_change_accounting_owner()
++    if isinstance(p, CC2Connection):
++        await p._check_cc2_transition({"software_version": {"ota_version": "?"}})
++        assert not p.can_change_accounting_owner()
++    await sample(p, 0)
++    assert p.can_change_accounting_owner()
++
++
++async def test_old_ledger_can_still_send_after_external_job(printer):
++    p = printer()
++    ledger.add("previous", p.id, 1, 3.0, 1000)
++    await sample(p, 13, 600, tray=3)
++    await sample(p, 9, 600, tray=3)
++    [entry] = persistence.load_history()
++    assert entry["spools"] == [] and entry["filament_g"] == 1.8
++    use = Mock(return_value={"outcome": "ok"})
++    assert ledger.process_due(use, None) == 1
++    use.assert_called_once_with(1, 3.0)
++    assert not ledger.has_unsettled(p.id)
++
++
++async def test_repairing_corrupt_ledger_does_not_duplicate_a_finished_local_print(printer):
++    p = printer(owner="spooler")
++    await sample(p, 13, 600)
++    ledger._file().write_text("{")
++    with pytest.raises(ValueError):
++        await sample(p, 9, 600)
++    assert ledger._file().read_text() == "{"
++    ledger._file().write_text("[]")
++    await sample(p, 9, 600)
++    [entry] = persistence.load_history()
++    [row] = ledger.all_entries()
++    assert row["history_id"] == entry["id"]
++
++
++@pytest.mark.parametrize("status", ledger.STATUSES)
++def test_handover_checks_only_unsettled_debits_for_this_printer(status):
++    assert not ledger.has_unsettled("fixture")
++    ledger.add("previous", "fixture", 1, 3, 1000, status=status)
++    assert ledger.has_unsettled("fixture") == (status in ledger.UNSENT)
++    assert not ledger.has_unsettled("other")
++
++
++@pytest.mark.parametrize("raw", ["{", "{}", "[null]", '[{"status":"sent"}]', '[{"printer_id":"fixture"}]'])
++def test_damaged_ledger_blocks_handover_and_cannot_be_overwritten(raw):
++    ledger._file().write_text(raw)
++    assert ledger.has_unsettled("fixture")
++    with pytest.raises(ValueError):
++        ledger.add("sample", "fixture", 1, 3, 1000)
++    assert ledger._file().read_text() == raw
++
++
++@pytest.mark.parametrize("raw", ["{", "[]", '{"fixture":null}', '{"fixture":{}}'])
++def test_damaged_active_state_is_not_treated_as_an_absent_print(raw):
++    printaccount._file().write_text(raw)
++    with pytest.raises(ValueError, match="accounting"):
++        printaccount.load_active("fixture")
++    assert printaccount._file().read_text() == raw
++
++
++def test_unreadable_state_blocks_handover():
++    ledger._file().mkdir()
++    printaccount._file().mkdir()
++    assert ledger.has_unsettled("fixture")
++    with pytest.raises(OSError):
++        printaccount.load_active("fixture")
++
++
++@pytest.mark.parametrize("route", ["api_status", "fixture/api_response"])
++async def test_metadata_before_first_print_frame_does_not_close_a_saved_job(printer, route):
++    p = printer(owner="spooler")
++    p._mqtt_registered = True
++    saved = PrintAccounting(accounting_owner="external", filename="sample.gcode", current_spool=1)
++    saved.observe(600)
++    printaccount.save_active(p.id, saved)
++    p.status = {"PrintInfo": {}}
++    await p._check_print_transition()
++    assert printaccount.load_active(p.id).print_id == saved.print_id
++
++    async def frame(data):
++        payload = json.dumps({"method": 1001, "result": data}).encode()
++        await p._handle_mqtt_message(SimpleNamespace(topic="elegoo/fixture/" + route, payload=payload))
++
++    await frame({"software_version": {"ota_version": "?"}})
++    assert not p.can_change_accounting_owner()
++    assert not persistence.load_history() and not ledger.all_entries()
++    await frame({"print_status": {"state": "printing", "filename": "sample.gcode", "print_duration": 10}})
++    assert p._acct.print_id == saved.print_id
++    await sample(p, 9, 1000)
++    [entry] = persistence.load_history()
++    assert entry["id"] == saved.print_id and not ledger.all_entries()
+diff --git a/tests/test_external_token_visibility.py b/tests/test_external_token_visibility.py
+index e5e4139..a244902 100644
+--- a/tests/test_external_token_visibility.py
++++ b/tests/test_external_token_visibility.py
+@@ -235,2 +235,14 @@ def test_the_frozen_set_does_not_follow_later_role_changes(two_printers, history
+     assert _call("GET", "/api/external/v1/history", key)[1]["total"] == 1
+     assert _call("GET", f"/api/external/v1/history/{B}", key)[0] == 404
++
++
++def test_scoped_printer_options_do_not_expose_transport_details(monkeypatch):
++    from printers.moonraker import MoonrakerConnection
++    p = MoonrakerConnection("fixture", "printer.invalid", "Fixture")
++    p.accounting_owner, p.moonraker_port = "external", 80
++    monkeypatch.setattr(state, "printers", {p.id: p, "hidden": _FakePrinter("hidden")})
++    status, data = _call("GET", "/api/external/v1/printers?include=accounting", _key_for([p.id]))
++    assert status == 200 and "printer.invalid" not in json.dumps(data)
++    [item] = data["items"]
++    assert item["accounting_owner"] == "external" and "moonraker_port" not in item
++    assert item["active_accounting_owner"] is None
+diff --git a/tests/test_firmware.py b/tests/test_firmware.py
+index 27b0b87..76a07b1 100644
+--- a/tests/test_firmware.py
++++ b/tests/test_firmware.py
+@@ -39,8 +39,39 @@ def test_exact_pattern_and_case(tested):
+ 
+ def test_unknown_version_gives_no_verdict(tested):
+-    for v in (None, "", "   "):
++    for v in (None, "", "   ", "?", " ? "):
+         assert firmware.is_tested("cc1", v) is None
+ 
+ 
++@pytest.mark.parametrize("adapter", [CC1Connection, CC2Connection, MoonrakerConnection, PrusaConnection])
++def test_placeholder_version_does_not_replace_known_firmware(tested, monkeypatch, adapter):
++    p = adapter("fixture", "printer.invalid", "Fixture")
++    p.attrs = {"FirmwareVersion": " ? "}
++    p._fw_noted = "V0.4.0-o"
++    assert p.firmware_version is None
++    assert p.to_dict()["firmware_tested"] is None
++    monkeypatch.setattr(firmware, "remember", lambda *args: pytest.fail("Unknown version persisted"))
++    p._note_firmware()
++    assert p._fw_noted == "V0.4.0-o"
++
++
++def test_wildcard_note_never_matches_an_unknown_version(tested):
++    tested({"cc1": {"tested": ["*"], "notes": {"*": "Known version"}}})
++    for unknown in (None, "", "  ", "?", " ? "):
++        assert firmware.note_for("cc1", unknown) is None
++        assert firmware.is_tested("cc1", unknown) is None
++    assert firmware.note_for("cc1", "v2") == "Known version"
++
++
++def test_legacy_placeholder_is_ignored_after_restart(tested, quiet):
++    firmware._seen_file().write_text(json.dumps({"fixture": " ? "}))
++    assert firmware.last_seen("fixture") is None
++    p = CC1Connection("fixture", "printer.invalid", "Fixture")
++    p.attrs = {"FirmwareVersion": " V2.0 "}
++    p._note_firmware()
++    firmware.remember("fixture", "?")
++    assert firmware.last_seen("fixture") == "V2.0"
++    assert quiet == []
++
++
+ def test_printer_type_with_nothing_listed_is_untested_not_an_error(tested):
+     assert firmware.is_tested("moonraker", "v0.12.0") is False
+diff --git a/tests/test_printer_options_candidate.py b/tests/test_printer_options_candidate.py
+new file mode 100755
+index 0000000..ccb35d7
+--- /dev/null
++++ b/tests/test_printer_options_candidate.py
+@@ -0,0 +1,32 @@
++import unittest
++from printer_options import accounting_owner, moonraker_port, moonraker_url
++
++class OptionTests(unittest.TestCase):
++    def test_default(self):
++        self.assertEqual(moonraker_url('printer.invalid'), 'http://printer.invalid:7125')
++    def test_proxy(self):
++        self.assertEqual(moonraker_url('printer.invalid', 80), 'http://printer.invalid:80')
++    def test_ipv6(self):
++        self.assertEqual(moonraker_url('2001:db8::1', 8080), 'http://[2001:db8::1]:8080')
++    def test_invalid_port(self):
++        for v in (0, -1, 65536, True, 80.0, '80', None):
++            with self.subTest(v=v), self.assertRaises(ValueError): moonraker_port(v)
++    def test_port_limits(self):
++        self.assertEqual(moonraker_port(1), 1)
++        self.assertEqual(moonraker_port(65535), 65535)
++    def test_invalid_hosts(self):
++        for v in ('http://printer.invalid', 'printer.invalid/path', 'printer.invalid:80', 'a@b', '', '[2001:db8::1]', 'fe80::1%eth0'):
++            with self.subTest(v=v), self.assertRaises(ValueError): moonraker_url(v)
++    def test_dns_labels(self):
++        for host in ('a..b', 'a.-b', 'a-.b', 'x'*64 + '.invalid', '.'.join(['999'] * 4)):
++            with self.subTest(host=host), self.assertRaises(ValueError):
++                moonraker_url(host)
++        self.assertEqual(moonraker_url('a-b.invalid'), 'http://a-b.invalid:7125')
++
++    def test_ownership(self):
++        self.assertEqual(accounting_owner('spooler'), 'spooler')
++        self.assertEqual(accounting_owner('external'), 'external')
++        for v in (None, '', True, 'auto', 'CC2'):
++            with self.subTest(v=v), self.assertRaises(ValueError): accounting_owner(v)
++
++if __name__ == '__main__': unittest.main()
+diff --git a/tests/test_settings_roundtrip.py b/tests/test_settings_roundtrip.py
+new file mode 100755
+index 0000000..25860e6
+--- /dev/null
++++ b/tests/test_settings_roundtrip.py
+@@ -0,0 +1,207 @@
++"""Offline driver, persistence, browser and scoped HTTP contract tests."""
++import asyncio
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++import json
++import threading
++from unittest.mock import AsyncMock
++
++import pytest
++
++import backup
++import ledger
++import persistence
++import printaccount
++import server
++import state
++import ws_handler
++from printers.base import PrinterConnection
++from printers.moonraker import MoonrakerConnection
++from uploads import UploadError
++
++
++@pytest.fixture(autouse=True)
++def offline(monkeypatch):
++    monkeypatch.setattr(PrinterConnection, "start", AsyncMock())
++    monkeypatch.setattr(PrinterConnection, "_broadcast_state", AsyncMock())
++    monkeypatch.setattr(ws_handler, "_settings_lock", asyncio.Lock())
++
++
++async def request(action, **fields):
++    class Browser:
++        _spooler_user = ""
++        errors = []
++
++        async def send(self, data):
++            msg = json.loads(data)
++            if msg["type"] == "error":
++                self.errors.append(msg["message"])
++
++    ws = Browser()
++    await ws_handler.handle_browser_message(ws, json.dumps({"action": action, **fields}))
++    return ws.errors
++
++
++async def add(**fields):
++    assert not await request("add_printer", ip="printer.invalid", printer_type="moonraker", **fields)
++    [p] = state.printers.values()
++    p.connected = True
++    p.status = {"PrintInfo": {"Status": 0}}
++    await p._check_print_transition()
++    return p
++
++
++async def test_roundtrip_backup_restore_and_defaults(tmp_path):
++    p = await add()
++    assert p.moonraker_port == 7125 and p.accounting_owner == "spooler"
++    assert not await request("update_printer", printer_id=p.id, accounting_owner="external",
++                             moonraker_port=80, ip="2001:db8::1")
++    assert not p.connected and p._base == "http://[2001:db8::1]:80"
++    assert p.to_dict()["accounting_owner"] == "external"
++    assert p.to_dict()["moonraker_port"] == 80
++    assert not await request("update_printer", printer_id=p.id, name="Fixture")
++    saved = tmp_path / "synthetic.zip"
++    backup.create_backup_zip(saved)
++    [legacy] = persistence.load_printers()
++    del legacy["moonraker_port"], legacy["accounting_owner"]
++    persistence.PRINTERS_FILE.write_text(json.dumps([legacy]))
++    q = server.saved_printers()[p.id]
++    assert q.accounting_owner == "spooler" and q.moonraker_port == 7125
++    backup.restore_from_zip(saved)
++    restored = server.saved_printers()[p.id]
++    assert restored.accounting_owner == "external" and restored._base == p._base
++    assert not restored.connected
++
++
++@pytest.mark.parametrize("fields", [
++    {"moonraker_port": value} for value in (True, "80", None, 2.5, 0, 65536)
++] + [{"accounting_owner": "auto"}, {"ip": "bad..invalid"}, {"ip": "user@printer.invalid"},
++     {"ip": "printer.invalid:80"}, {"ip": None}, {"name": []}, {"printer_type": []}])
++async def test_invalid_changes_leave_storage_and_driver_unchanged(fields):
++    p = await add()
++    before = persistence.PRINTERS_FILE.read_bytes()
++    assert await request("update_printer", printer_id=p.id, **fields)
++    assert persistence.PRINTERS_FILE.read_bytes() == before and p.connected
++    assert p.moonraker_port == 7125 and p.accounting_owner == "spooler"
++    assert p.ip == "printer.invalid"
++
++
++async def test_invalid_add_and_permission_scope(monkeypatch):
++    assert await request("add_printer", printer_type="cc2", ip="cc.invalid", moonraker_port=80)
++    assert await request("add_printer", printer_type="moonraker", ip="test.invalid", moonraker_port=False)
++    assert not state.printers and not persistence.PRINTERS_FILE.exists()
++    p = await add()
++    monkeypatch.setattr(ws_handler, "_ws_can_see", lambda *args: False)
++    assert await request("update_printer", printer_id=p.id, accounting_owner="external")
++    assert await request("remove_printer", printer_id=p.id)
++    assert p.id in state.printers and p.accounting_owner == "spooler"
++
++
++@pytest.mark.parametrize("field,value", [("moonraker_port", True), ("accounting_owner", None),
++                                         ("ip", "printer.invalid/path")])
++async def test_invalid_on_disk_stops_before_connections(field, value):
++    await add()
++    [row] = persistence.load_printers()
++    row[field] = value
++    persistence.PRINTERS_FILE.write_text(json.dumps([row]))
++    with pytest.raises(ValueError):
++        server.saved_printers()
++    persistence.PRINTERS_FILE.write_text("{")
++    with pytest.raises(ValueError):
++        server.saved_printers()
++
++
++async def test_handover_denied_until_resolved():
++    p = await add()
++    change = {"printer_id": p.id, "accounting_owner": "external"}
++    p.connected = False
++    assert await request("update_printer", **change)
++    p.connected = True
++    p._acct = printaccount.PrintAccounting()
++    assert await request("update_printer", **change)
++    printaccount.save_active(p.id, p._acct)
++    p._acct = None
++    assert await request("update_printer", **change)
++    printaccount.clear_active(p.id)
++    ledger.add("fixture", p.id, 1, 1.8, 600)
++    before = ledger.all_entries()
++    assert await request("update_printer", **change)
++    assert ledger.all_entries() == before and p.accounting_owner == "spooler"
++    ledger.mark_sent(before[0]["id"])
++    ledger.add("other", "other", 2, 1.8, 600)
++    before = ledger.all_entries()
++    assert not await request("update_printer", **change)
++    assert ledger.all_entries() == before and p.accounting_owner == "external"
++    assert not await request("update_printer", printer_id=p.id, accounting_owner="spooler")
++    assert server.saved_printers()[p.id].accounting_owner == "spooler"
++
++
++async def test_concurrent_edits_preserve_unrelated_changes():
++    p = await add()
++    errors = await asyncio.gather(request("update_printer", printer_id=p.id, name="Changed"),
++                                  request("update_printer", printer_id=p.id, moonraker_port=80))
++    assert not any(errors)
++    q = server.saved_printers()[p.id]
++    assert (q.name, q.moonraker_port) == (p.name, p.moonraker_port) == ("Changed", 80)
++
++
++async def test_io_failure_preserves_connection_and_file(monkeypatch):
++    p = await add()
++    before = persistence.PRINTERS_FILE.read_bytes()
++
++    def fail(*args):
++        raise OSError("private-detail")
++
++    monkeypatch.setattr(persistence.os, "replace", fail)
++    errors = await request("update_printer", printer_id=p.id, name="Changed", moonraker_port=80)
++    assert errors and "private-detail" not in str(errors)
++    assert p.connected and p.moonraker_port == 7125 and p.name != "Changed"
++    assert persistence.PRINTERS_FILE.read_bytes() == before
++
++
++@pytest.mark.parametrize("port", [7125, 80, 8080])
++async def test_http_and_multipart_use_the_same_port(port, tmp_path, monkeypatch):
++    # Route logical ports only to the fixture's ephemeral loopback socket.
++    # This exercises both HTTP libraries and never resolves a printer name.
++    import socket
++    seen = []
++
++    class Target(BaseHTTPRequestHandler):
++        def log_message(self, *args):
++            pass
++
++        def do_GET(self):
++            self.send_response(200)
++            self.end_headers()
++            self.wfile.write(b'{"result": "ok"}')
++
++        def do_POST(self):
++            data = self.rfile.read(int(self.headers["Content-Length"]))
++            self.send_response(201 if b"synthetic" in data else 400)
++            self.end_headers()
++
++    with ThreadingHTTPServer(("127.0.0.1", 0), Target) as mock:
++        worker = threading.Thread(target=mock.serve_forever, daemon=True)
++        worker.start()
++        connect = socket.create_connection
++
++        def local(address, *args, **kwargs):
++            assert address == ("printer.invalid", port)
++            seen.append(address)
++            return connect(mock.server_address, *args, **kwargs)
++
++        monkeypatch.setattr(socket, "create_connection", local)
++        monkeypatch.setenv("no_proxy", "*")
++        p = MoonrakerConnection("fixture", "printer.invalid", "Fixture")
++        p.moonraker_port = port
++        sample = tmp_path / "fixture.gcode"
++        sample.write_bytes(b"synthetic")
++        try:
++            assert await p._req("GET", "/printer/info") == {"result": "ok"}
++            assert await p.upload_file(sample, "fixture.gcode")
++            sample.write_bytes(b"invalid")
++            with pytest.raises(UploadError, match="HTTP 400"):
++                await p.upload_file(sample, "fixture.gcode")
++            assert len(seen) == 3
++        finally:
++            mock.shutdown()
++            worker.join()
+diff --git a/web/e2e/smoke.spec.ts b/web/e2e/smoke.spec.ts
+index 01030f2..86309a5 100644
+--- a/web/e2e/smoke.spec.ts
++++ b/web/e2e/smoke.spec.ts
+@@ -66,2 +66,66 @@ test("a request someone makes shows up in the Inbox count on the Printers page",
+ 	await expect(inbox).toContainText('1 waiting');
+ });
++
++// Intercept all WebSockets before opening the forms. A submitted fixture must
++// never reach even the mock server's real printer drivers or discovery path.
++for (const colorScheme of ['light', 'dark'] as const) {
++	test(`printer options on a phone in ${colorScheme} mode`, async ({ page }) => {
++		await page.setViewportSize({ width: 360, height: 740 });
++		await page.emulateMedia({ colorScheme });
++		await signIn(page, 'boss');
++		const sent: Record<string, unknown>[] = [];
++		let refresh: (state: string) => void = () => { throw Error('No mock connection'); };
++		await page.routeWebSocket(/.*/, (socket) => {
++			refresh = (state) => socket.send(JSON.stringify({
++				type: 'printer_update',
++				printer: {
++					id: 'fixture', name: 'Test printer', ip: 'fixture.invalid', printer_type: 'moonraker',
++					state, connected: true, accounting_owner: 'external', moonraker_port: 80
++				}
++			}));
++			socket.onMessage((data) => {
++				const msg = JSON.parse(String(data));
++				if (msg.action === 'list_printers') refresh('idle');
++				if (['update_printer', 'add_printer'].includes(msg.action)) sent.push(msg);
++			});
++		});
++		await page.goto('/settings/printers');
++		await expect(page.getByText('Filament deductions by external service')).toBeVisible();
++		await page.getByRole('button', { name: 'Edit', exact: true }).click();
++		const dialog = page.getByRole('dialog');
++		const port = dialog.getByLabel('Moonraker HTTP port');
++		const owner = dialog.getByLabel('Filament deductions');
++		await expect(port).toHaveValue('80');
++		await expect(owner).toHaveValue('external');
++		await expect(dialog.getByText(/cannot confirm deductions/)).toBeVisible();
++		await port.fill('7125');
++		refresh('printing');
++		await expect(owner).toBeDisabled();
++		await expect(port).toHaveValue('7125');
++		refresh('idle');
++		await expect(owner).toBeEnabled();
++		await owner.selectOption('spooler');
++		await dialog.getByRole('button', { name: 'Save' }).click();
++		await expect.poll(() => sent.length).toBe(1);
++		expect(sent[0]).toMatchObject({ action: 'update_printer', accounting_owner: 'spooler', moonraker_port: 7125 });
++		await expect(dialog).toHaveCount(0);
++
++		await page.getByRole('button', { name: 'Add printer', exact: true }).click();
++		await expect(owner).toHaveValue('spooler');
++		await expect(port).toHaveCount(0);
++		await dialog.getByLabel('IP address').fill('proxy.invalid');
++		await dialog.getByLabel('Printer type').selectOption('moonraker');
++		await expect(port).toHaveValue('7125');
++		await owner.selectOption('external');
++		await port.fill('65536');
++		const add = dialog.getByRole('button', { name: 'Add printer', exact: true });
++		await add.click();
++		expect(await port.evaluate((field) => field.matches(':invalid'))).toBe(true);
++		expect(sent).toHaveLength(1);
++		await expect(dialog).toBeVisible();
++		await port.fill('80');
++		await add.click();
++		await expect.poll(() => sent.length).toBe(2);
++		expect(sent[1]).toMatchObject({ action: 'add_printer', accounting_owner: 'external', moonraker_port: 80 });
++	});
++}
+diff --git a/web/src/lib/spooler/AddPrinterDialog.svelte b/web/src/lib/spooler/AddPrinterDialog.svelte
+index 13c03d3..d237fcb 100644
+--- a/web/src/lib/spooler/AddPrinterDialog.svelte
++++ b/web/src/lib/spooler/AddPrinterDialog.svelte
+@@ -10,4 +10,7 @@
+ 	import { Search, Plus, LoaderCircle } from '@lucide/svelte';
+ 	import { live } from './live.svelte';
++	import PrinterOptions from './PrinterOptions.svelte';
++	import { DEFAULT_PORT, printerOptions } from './printer-options';
++	import type { AccountingOwner } from './types';
+ 
+ 	const TYPES = [
+@@ -22,4 +25,6 @@
+ 	let type = $state('cc1');
+ 	let code = $state('');
++	let owner = $state<AccountingOwner>('spooler');
++	let port = $state<number | undefined>(DEFAULT_PORT);
+ 	const needsKey = $derived(type !== 'cc1');
+ 	const keyLabel = $derived(type === 'cc2' ? 'MQTT password' : 'API key');
+@@ -34,4 +39,6 @@
+ 		type = a.type ?? 'cc1';
+ 		code = '';
++		owner = 'spooler';
++		port = DEFAULT_PORT;
+ 		if (a.scan) live.discover();
+ 		// A CC2 from a scan only needs its access code.
+@@ -41,5 +48,11 @@
+ 	function add() {
+ 		if (!ip.trim()) return toast.error('Enter an IP address');
+-		live.send({ action: 'add_printer', ip: ip.trim(), name: name.trim() || undefined, printer_type: type, access_code: code.trim() });
++		const options = printerOptions(type, owner, port);
++		if (!options) return toast.error('Choose a deduction service and a valid HTTP port (1–65535)');
++		const sent = live.send({
++			action: 'add_printer', ip: ip.trim(), name: name.trim() || undefined,
++			printer_type: type, access_code: code.trim(), ...options
++		});
++		if (!sent) return toast.error('Wait for Spooler to reconnect and try again');
+ 		live.addPrinter = null;
+ 	}
+@@ -47,5 +60,5 @@
+ 
+ <Dialog.Root open={!!live.addPrinter} onOpenChange={(o) => !o && (live.addPrinter = null)}>
+-	<Dialog.Content class="sm:max-w-md">
++	<Dialog.Content class="max-h-[90dvh] grid-cols-1 overflow-y-auto sm:max-w-md">
+ 		<Dialog.Header>
+ 			<Dialog.Title>Add printer</Dialog.Title>
+@@ -72,4 +85,5 @@
+ 				</select>
+ 			</div>
++			<PrinterOptions {type} bind:owner bind:port />
+ 			{#if needsKey}
+ 				<div class="space-y-1.5"><Label for="ap-code">{keyLabel}</Label><Input id="ap-code" type="password" maxlength={64} placeholder={keyHint} bind:value={code} bind:ref={codeInput} /></div>
+diff --git a/web/src/lib/spooler/Footer.svelte b/web/src/lib/spooler/Footer.svelte
+index 8d0f218..c25c24d 100644
+--- a/web/src/lib/spooler/Footer.svelte
++++ b/web/src/lib/spooler/Footer.svelte
+@@ -7,5 +7,5 @@
+ 	import { live } from './live.svelte';
+ 	import ChangelogDialog from './ChangelogDialog.svelte';
+-	import { RELEASES_URL, movedText } from './project';
++	import { MODIFIED_SOURCE, RELEASES_URL, movedText } from './project';
+ 	import ReportDialog from './ReportDialog.svelte';
+ 
+@@ -41,4 +41,6 @@
+ <footer class="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-2 border-t pt-4 text-xs">
+ 	<span class="font-medium">Spooler v2</span>
++	<a href={MODIFIED_SOURCE} target="_blank" rel="noopener noreferrer"
++		class="text-foreground underline underline-offset-2">Modified source (private review)</a>
+ 	{#if loginOff}
+ 		<span class="flex items-center gap-1 text-warning" title="Login is switched off (AUTH_ENABLED=false): anyone on your network can use Spooler, including features that need login.">
+diff --git a/web/src/lib/spooler/PrinterCard.svelte b/web/src/lib/spooler/PrinterCard.svelte
+index e36bf94..14a98d9 100644
+--- a/web/src/lib/spooler/PrinterCard.svelte
++++ b/web/src/lib/spooler/PrinterCard.svelte
+@@ -13,5 +13,5 @@
+ 	import { resolve } from '$app/paths';
+ 	import { ISSUES_URL } from './project';
+-	import { ago, badgeText, cameraSrc, doneAt, duration, faultText, filament, isActive, isPaused, isPrinting, isStale, model, offlineText, pauses, reasonText, singleSpool, slots, stateOf } from './view';
++	import { ago, badgeText, cameraSrc, doneAt, duration, faultText, filament, isActive, isPaused, isPrinting, isStale, knownFirmware, model, offlineText, pauses, reasonText, singleSpool, slots, stateOf } from './view';
+ 
+ 	let { p, spools }: { p: Printer; spools: Spool[] } = $props();
+@@ -64,5 +64,8 @@
+ 			<Card.Description class="flex flex-wrap items-center gap-x-1.5 text-xs">
+ 				<span class="truncate">{model(p)}</span>
+-				{#if p.firmware_tested === false && p.firmware_version}
++				{#if (p.active_accounting_owner ?? p.accounting_owner) === 'external'}
++					<span title="Check deductions in Spoolman. Spooler cannot confirm them.">External deductions</span>
++				{/if}
++				{#if p.firmware_tested === false && knownFirmware(p.firmware_version)}
+ 					<a href={ISSUES_URL} target="_blank" rel="noopener" class="text-warning hover:underline"
+ 						title="Firmware {p.firmware_version} has not been tested with this version of Spooler. If something doesn't work as expected, it may be the firmware. Please report it on GitHub.">⚠ untested firmware</a>
+@@ -183,5 +186,5 @@
+ 							class="hover:bg-accent flex min-w-0 flex-col items-center gap-1 rounded-lg border p-1.5 text-center disabled:pointer-events-none {s.active ? 'border-primary/60 bg-primary/10' : ''} {s.ask || (s.unlinked && spoolman) ? 'border-warning/40 bg-warning/15' : ''} {s.empty ? 'opacity-50' : ''}"
+ 							disabled={!spoolman}
+-							title={s.ask ? `Which spool is in slot ${s.n}? Pick it` : s.unlinked && spoolman ? `Slot ${s.n} is loaded, but no spool is linked: its filament isn't tracked` : `Link a spool to slot ${s.n}`}
++							title={s.ask ? `Which spool is in slot ${s.n}? Pick it` : s.unlinked && spoolman ? `Link slot ${s.n} so Spooler can include the spool in print history` : `Link a spool to slot ${s.n}`}
+ 							onclick={() => openPicker(s.n - 1)}
+ 						>
+diff --git a/web/src/lib/spooler/PrinterOptions.svelte b/web/src/lib/spooler/PrinterOptions.svelte
+new file mode 100755
+index 0000000..85eebba
+--- /dev/null
++++ b/web/src/lib/spooler/PrinterOptions.svelte
+@@ -0,0 +1,47 @@
++<script lang="ts">
++	import { Input } from '#lib/components/ui/input/index.js';
++	import { Label } from '#lib/components/ui/label/index.js';
++	import type { AccountingOwner } from './types';
++
++	let { type, owner = $bindable(), port = $bindable(), locked = false }: {
++		type: string;
++		owner: AccountingOwner;
++		port: number | undefined;
++		locked?: boolean;
++	} = $props();
++	const id = $props.id();
++</script>
++
++{#if type === 'moonraker'}
++	<div class="space-y-1.5">
++		<Label for="{id}-port">Moonraker HTTP port</Label>
++		<Input id="{id}-port" type="number" min={1} max={65535} step={1} required
++			aria-describedby="{id}-port-help" bind:value={port} />
++		<p id="{id}-port-help" class="text-muted-foreground text-xs">
++			Use 7125 for a direct connection or the port of your HTTP proxy, such as 80.
++			Enter the address above without a port.
++		</p>
++	</div>
++{/if}
++
++<div class="space-y-1.5">
++	<Label for="{id}-owner">Filament deductions</Label>
++	<select id="{id}-owner" bind:value={owner} disabled={locked} aria-describedby="{id}-owner-help"
++		class="border-input bg-background h-9 w-full rounded-md border px-3 text-sm disabled:opacity-60">
++		<option value="spooler">Spooler</option>
++		<option value="external">External service</option>
++	</select>
++	<div id="{id}-owner-help" class="space-y-1 text-xs" aria-live="polite">
++		{#if locked}
++			<p class="text-muted-foreground">Connect the printer and wait until it is idle to change this setting.</p>
++		{/if}
++		{#if owner === 'external'}
++			<p class="border-warning/40 bg-warning/15 text-warning rounded-lg border p-2">
++				Another service must deduct filament in Spoolman. Spooler keeps print history but
++				cannot confirm deductions or take over if the service fails. Check each print in Spoolman.
++			</p>
++		{:else}
++			<p class="text-muted-foreground">Disable any other automatic deductions for this printer to avoid counting twice.</p>
++		{/if}
++	</div>
++</div>
+diff --git a/web/src/lib/spooler/ReportDialog.svelte b/web/src/lib/spooler/ReportDialog.svelte
+index 877c228..a065bab 100644
+--- a/web/src/lib/spooler/ReportDialog.svelte
++++ b/web/src/lib/spooler/ReportDialog.svelte
+@@ -10,4 +10,5 @@
+ 	import { live } from './live.svelte';
+ 	import { NEW_ISSUE_URL } from './project';
++	import { knownFirmware } from './view';
+ 
+ 	let { open = $bindable(false), version }: { open: boolean; version: string } = $props();
+@@ -35,6 +36,9 @@
+ 	function env() {
+ 		const list = printer === 'none' ? [] : printers.filter((p) => !printer || p.id === printer);
+-		const attrs = (p: (typeof printers)[number]) => p.attrs as { Model?: string; FirmwareVersion?: string };
+-		const lines = list.map((p) => `- ${p.printer_type}${attrs(p).Model ? ' ' + attrs(p).Model : ''}${attrs(p).FirmwareVersion ? ', firmware ' + attrs(p).FirmwareVersion : ''}`);
++		const lines = list.map((p) => {
++			const model = (p.attrs as { Model?: string })?.Model;
++			const version = knownFirmware(p.firmware_version);
++			return `- ${p.printer_type}${model ? ' ' + model : ''}${version ? ', firmware ' + version : ''}`;
++		});
+ 		return ['**Environment**', `- Spooler version: ${version}`, `- Browser: ${navigator.userAgent}`, '- Printer:', ...(lines.length ? lines : ['- (none)'])].join('\n');
+ 	}
+diff --git a/web/src/lib/spooler/SpoolPicker.svelte b/web/src/lib/spooler/SpoolPicker.svelte
+index 5c442e4..da721a5 100644
+--- a/web/src/lib/spooler/SpoolPicker.svelte
++++ b/web/src/lib/spooler/SpoolPicker.svelte
+@@ -164,6 +164,9 @@
+ 				<AlertDialog.Title>What happened to the spool?</AlertDialog.Title>
+ 				<AlertDialog.Description>
+-					A print is running in this slot. If the old link was wrong, the whole print is charged to this
+-					spool. If you changed the spool, only the rest of the print is.
++					If the old link was wrong, Spooler assigns all usage from this slot to the new spool.
++					If you changed the spool, it assigns only the remaining usage.
++					{#if (printer?.active_accounting_owner ?? printer?.accounting_owner) === 'external'}
++						This updates print history. Check deductions separately with the external service.
++					{/if}
+ 				</AlertDialog.Description>
+ 			</AlertDialog.Header>
+diff --git a/web/src/lib/spooler/live.svelte.ts b/web/src/lib/spooler/live.svelte.ts
+index f74d668..5502ec6 100644
+--- a/web/src/lib/spooler/live.svelte.ts
++++ b/web/src/lib/spooler/live.svelte.ts
+@@ -117,5 +117,7 @@ class Live {
+ 
+ 	send(obj: object) {
+-		if (this.#ws?.readyState === WebSocket.OPEN) this.#ws.send(JSON.stringify(obj));
++		if (this.#ws?.readyState !== WebSocket.OPEN) return false;
++		this.#ws.send(JSON.stringify(obj));
++		return true;
+ 	}
+ 
+diff --git a/web/src/lib/spooler/printer-options.test.ts b/web/src/lib/spooler/printer-options.test.ts
+new file mode 100755
+index 0000000..c9423dd
+--- /dev/null
++++ b/web/src/lib/spooler/printer-options.test.ts
+@@ -0,0 +1,42 @@
++import { describe, expect, it } from 'vitest';
++import { DEFAULT_PORT, canChangeOwner, printerOptions, settingsChanged } from './printer-options';
++import type { AccountingOwner, Printer } from './types';
++
++describe('printer options', () => {
++	it('sends an integer only for Moonraker, even after changing the selected driver', () => {
++		expect(DEFAULT_PORT).toBe(7125);
++		for (const port of [1, 80, 7125, 65535]) {
++			expect(printerOptions('moonraker', 'external', port)).toEqual({
++				accounting_owner: 'external', moonraker_port: port
++			});
++		}
++		expect(printerOptions('cc2', 'spooler', 80)).toEqual({ accounting_owner: 'spooler' });
++	});
++
++	it('rejects invalid input without silently switching the accounting service or HTTP port', () => {
++		expect(printerOptions('cc1', 'auto' as AccountingOwner, undefined)).toBeNull();
++		for (const port of [undefined, -1, 0, 0.1, 65536, Infinity, NaN, '80' as unknown as number]) {
++			expect(printerOptions('moonraker', 'spooler', port)).toBeNull();
++		}
++	});
++
++	it('locks handover while disconnected, in an uncertain state or during any job', () => {
++		const p = { connected: true, state: 'idle' } as Printer;
++		for (const state of ['idle', 'complete', 'cancelled']) {
++			expect(canChangeOwner({ ...p, state })).toBe(true);
++		}
++		for (const state of ['printing', 'preparing', 'paused', 'stopping', 'error', 'unknown']) {
++			expect(canChangeOwner({ ...p, state })).toBe(false);
++		}
++		expect(canChangeOwner({ ...p, connected: false })).toBe(false);
++		expect(canChangeOwner({ ...p, active_accounting_owner: 'external' })).toBe(false);
++	});
++
++	it('distinguishes telemetry and legacy defaults from settings changed by another client', () => {
++		const p = { name: 'Fixture', printer_type: 'moonraker' } as Printer;
++		expect(settingsChanged(p, { ...p, progress: 5, moonraker_port: 7125, accounting_owner: 'spooler' })).toBe(false);
++		expect(settingsChanged(p, { ...p, moonraker_port: 80 })).toBe(true);
++		expect(settingsChanged(p, { ...p, accounting_owner: 'external' })).toBe(true);
++		expect(settingsChanged(p, { ...p, name: 'Renamed' })).toBe(true);
++	});
++});
+diff --git a/web/src/lib/spooler/printer-options.ts b/web/src/lib/spooler/printer-options.ts
+new file mode 100755
+index 0000000..e45951f
+--- /dev/null
++++ b/web/src/lib/spooler/printer-options.ts
+@@ -0,0 +1,24 @@
++import type { AccountingOwner, Printer } from './types';
++
++export const DEFAULT_PORT = 7125;
++
++// Keep edits through telemetry refreshes. If another client saved new settings
++// while the editor was open, ask for a fresh edit instead of overwriting them.
++export function settingsChanged(before: Printer, now: Printer): boolean {
++	return before.name !== now.name || before.ip !== now.ip || before.printer_type !== now.printer_type ||
++		before.has_access_code !== now.has_access_code || !!before.auto_light !== !!now.auto_light ||
++		(before.accounting_owner ?? 'spooler') !== (now.accounting_owner ?? 'spooler') ||
++		(before.moonraker_port ?? DEFAULT_PORT) !== (now.moonraker_port ?? DEFAULT_PORT);
++}
++
++// The server also checks for saved jobs and unsettled ledger entries.
++export function canChangeOwner(p: Printer): boolean {
++	return p.connected && !p.active_accounting_owner && ['idle', 'complete', 'cancelled'].includes(p.state);
++}
++
++export function printerOptions(type: string, owner: AccountingOwner, port: number | undefined) {
++	if (owner !== 'spooler' && owner !== 'external') return null;
++	if (type !== 'moonraker') return { accounting_owner: owner };
++	if (port == null || !Number.isInteger(port) || port < 1 || port > 65535) return null;
++	return { accounting_owner: owner, moonraker_port: port };
++}
+diff --git a/web/src/lib/spooler/project.ts b/web/src/lib/spooler/project.ts
+index 7f9efb2..ed8e29a 100644
+--- a/web/src/lib/spooler/project.ts
++++ b/web/src/lib/spooler/project.ts
+@@ -6,4 +6,5 @@ export const ISSUES_URL = `${REPO_URL}/issues`;
+ export const NEW_ISSUE_URL = `${ISSUES_URL}/new`;
+ export const RELEASES_URL = `${REPO_URL}/releases`;
++export const MODIFIED_SOURCE = 'https://github.com/Foddix/Spooler-V2-Patches/tree/v0.2.0-review.1';
+ 
+ // An install still on the old Docker image (the image does not move with the repository): what to change.
+diff --git a/web/src/lib/spooler/stats.ts b/web/src/lib/spooler/stats.ts
+index 9f9e591..827ebe1 100644
+--- a/web/src/lib/spooler/stats.ts
++++ b/web/src/lib/spooler/stats.ts
+@@ -3,4 +3,5 @@
+ // series come from /api/stats (stats.py); this only draws them.
+ import { categoryLabel, initiatorLabel } from './view';
++import type { AccountingOwner } from './types';
+ 
+ export type EndState = 'complete' | 'cancelled' | 'error';
+@@ -20,4 +21,5 @@ export type HistoryEntry = {
+ 	note?: string;
+ 	owner?: string;
++	accounting_owner?: AccountingOwner | null;
+ 	verdict?: 'ok' | 'failed' | string | null;
+ 	end_state?: EndState | string | null;
+diff --git a/web/src/lib/spooler/types.ts b/web/src/lib/spooler/types.ts
+index 2b7facd..caef790 100644
+--- a/web/src/lib/spooler/types.ts
++++ b/web/src/lib/spooler/types.ts
+@@ -24,8 +24,13 @@ export type CanvasTray = {
+ };
+ 
++export type AccountingOwner = 'spooler' | 'external';
++
+ export type Printer = {
+ 	id: string;
+ 	name: string;
+ 	printer_type: string;
++	accounting_owner?: AccountingOwner;
++	active_accounting_owner?: AccountingOwner | null;
++	moonraker_port?: number | null;
+ 	connected: boolean;
+ 	// Why the printer is unreachable (printers/base.py) and when the outage began.
+diff --git a/web/src/lib/spooler/view.test.ts b/web/src/lib/spooler/view.test.ts
+index 779546d..9973fa2 100644
+--- a/web/src/lib/spooler/view.test.ts
++++ b/web/src/lib/spooler/view.test.ts
+@@ -115,4 +115,11 @@ describe('model and camera', () => {
+ 	});
+ 
++	it('hides unknown firmware placeholders and trims real versions', () => {
++		for (const version of ['', ' ', '?', ' ? ']) {
++			expect(model(printer({ firmware_version: version }))).toBe('Centauri Carbon 2');
++		}
++		expect(model(printer({ firmware_version: ' vNext ' }))).toBe('Centauri Carbon 2 · fw vNext');
++	});
++
+ 	it('goes through Spooler for the camera, only while it can work', () => {
+ 		expect(cameraSrc(printer({ id: 'a b' }))).toBe('/api/camera/a%20b');
+diff --git a/web/src/lib/spooler/view.ts b/web/src/lib/spooler/view.ts
+index b92a4d7..2de1f6d 100644
+--- a/web/src/lib/spooler/view.ts
++++ b/web/src/lib/spooler/view.ts
+@@ -174,7 +174,13 @@ export function faultText(f: Omit<Reason, 'kind' | 'initiated_by'>): string {
+ }
+ 
++export function knownFirmware(value: unknown): string | null {
++	const version = typeof value === 'string' ? value.trim() : '';
++	return version && version !== '?' ? version : null;
++}
++
+ export function model(p: Printer): string {
+ 	const name = p.attrs?.MachineName || p.attrs?.Name || p.printer_type.toUpperCase();
+-	return p.firmware_version ? `${name} · fw ${p.firmware_version}` : name;
++	const version = knownFirmware(p.firmware_version);
++	return version ? `${name} · fw ${version}` : name;
+ }
+ 
+diff --git a/web/src/routes/settings/printers/+page.svelte b/web/src/routes/settings/printers/+page.svelte
+index 793f955..76c549c 100644
+--- a/web/src/routes/settings/printers/+page.svelte
++++ b/web/src/routes/settings/printers/+page.svelte
+@@ -12,4 +12,7 @@
+ 	import SettingsHeader from '#lib/spooler/SettingsHeader.svelte';
+ 	import AddPrinterDialog from '#lib/spooler/AddPrinterDialog.svelte';
++	import PrinterOptions from '#lib/spooler/PrinterOptions.svelte';
++	import { DEFAULT_PORT, canChangeOwner, printerOptions, settingsChanged } from '#lib/spooler/printer-options.js';
++	import type { AccountingOwner, Printer } from '#lib/spooler/types.js';
+ 	import { live } from '#lib/spooler/live.svelte.js';
+ 	import { ask } from '#lib/spooler/confirm.svelte.js';
+@@ -24,18 +27,25 @@
+ 	const canManage = $derived(live.perms.includes('printers.manage'));
+ 
+-	let editId = $state<string | null>(null);
+-	const p = $derived(editId ? live.printers[editId] : undefined);
++	let original = $state.raw<Printer | null>(null);
++	const p = $derived(original ? live.printers[original.id] : undefined);
+ 	let name = $state('');
+ 	let ip = $state('');
+ 	let code = $state('');
++	let owner = $state<AccountingOwner>('spooler');
++	let port = $state<number | undefined>(DEFAULT_PORT);
+ 	let autoLight = $state(false);
+-	$effect(() => {
+-		const x = editId ? live.printers[editId] : undefined;
+-		if (!x) return;
++	function edit(x: Printer) {
++		original = x;
+ 		name = x.name;
+ 		ip = x.ip ?? '';
+ 		code = '';
++		owner = x.accounting_owner ?? 'spooler';
++		port = x.moonraker_port ?? DEFAULT_PORT;
+ 		autoLight = !!x.auto_light;
+-	});
++	}
++	function closeEditor() {
++		original = null;
++		code = '';
++	}
+ 	const needsKey = $derived(!!p && p.printer_type !== 'cc1');
+ 	// Automatic light applies to the printers that have a light Spooler can switch.
+@@ -44,9 +54,19 @@
+ 	function save(e: SubmitEvent) {
+ 		e.preventDefault();
+-		if (!p) return;
++		if (!p || !original || !canManage) return;
++		if (settingsChanged(original, p)) return toast.error('Settings changed elsewhere. Reopen this printer to review them.');
+ 		if (!ip.trim()) return toast.error('IP address is required');
+ 		if (!name.trim()) return toast.error('Enter a printer name');
+-		live.send({ action: 'update_printer', printer_id: p.id, name: name.trim(), ip: ip.trim(), access_code: code.trim(), auto_light: autoLight });
+-		editId = null;
++		if (owner !== (p.accounting_owner ?? 'spooler') && !canChangeOwner(p)) {
++			return toast.error('Wait until the printer is connected and idle to change deductions');
++		}
++		const options = printerOptions(p.printer_type, owner, port);
++		if (!options) return toast.error('Choose a deduction service and a valid HTTP port (1–65535)');
++		const sent = live.send({
++			action: 'update_printer', printer_id: p.id, name: name.trim(), ip: ip.trim(),
++			access_code: code.trim(), auto_light: autoLight, ...options
++		});
++		if (!sent) return toast.error('Wait for Spooler to reconnect and try again');
++		closeEditor();
+ 	}
+ 	async function remove() {
+@@ -54,5 +74,5 @@
+ 		if (!(await ask({ title: `Remove ${p.name}?`, description: 'Its buttons on the card go with it.', action: 'Remove', destructive: true }))) return;
+ 		live.send({ action: 'remove_printer', printer_id: p.id });
+-		editId = null;
++		closeEditor();
+ 	}
+ </script>
+@@ -75,7 +95,13 @@
+ 			<div class="min-w-0 flex-1">
+ 				<div class="text-sm font-medium">{x.name}</div>
+-				<div class="text-muted-foreground text-xs">{x.ip} · {x.printer_type.toUpperCase()}</div>
++				<div class="text-muted-foreground wrap-anywhere text-xs">
++					{x.ip} · {x.printer_type.toUpperCase()}
++					{#if x.printer_type === 'moonraker'} · HTTP port {x.moonraker_port ?? DEFAULT_PORT}{/if}
++				</div>
++				<div class="text-muted-foreground text-xs">
++					Filament deductions by {x.accounting_owner === 'external' ? 'external service' : 'Spooler'}
++				</div>
+ 			</div>
+-			{#if canManage}<Button size="sm" variant="secondary" onclick={() => (editId = x.id)}><Pencil />Edit</Button>{/if}
++			{#if canManage}<Button size="sm" variant="secondary" onclick={() => edit(x)}><Pencil />Edit</Button>{/if}
+ 		</div>
+ 	{:else}
+@@ -84,6 +110,6 @@
+ </Card.Root>
+ 
+-<Dialog.Root open={!!p} onOpenChange={(o) => !o && (editId = null)}>
+-	<Dialog.Content class="sm:max-w-md">
++<Dialog.Root open={!!p} onOpenChange={(o) => !o && closeEditor()}>
++	<Dialog.Content class="max-h-[90dvh] grid-cols-1 overflow-y-auto sm:max-w-md">
+ 		<Dialog.Header><Dialog.Title>Edit printer</Dialog.Title></Dialog.Header>
+ 		<form class="space-y-3" onsubmit={save}>
+@@ -91,4 +117,7 @@
+ 			<div class="space-y-1.5"><Label for="ep-ip">IP address</Label><Input id="ep-ip" bind:value={ip} /></div>
+ 			<div class="space-y-1.5"><Label>Printer type</Label><p class="text-muted-foreground text-sm">{p ? (TYPE_LABEL[p.printer_type] ?? p.printer_type) : ''}</p></div>
++			{#if p}
++				<PrinterOptions type={p.printer_type} bind:owner bind:port locked={!canChangeOwner(p)} />
++			{/if}
+ 			{#if needsKey && p}
+ 				<div class="space-y-1.5">
+diff --git a/web/src/routes/stats/print/+page.svelte b/web/src/routes/stats/print/+page.svelte
+index a6fdd11..f260044 100644
+--- a/web/src/routes/stats/print/+page.svelte
++++ b/web/src/routes/stats/print/+page.svelte
+@@ -69,4 +69,9 @@
+ 			['Filament', `${num((e.filament_mm || 0) / 1000, 2)} m · ${num(e.filament_g, 1)} g`]
+ 		];
++		if (e.accounting_owner === 'external') {
++			f.push(['Deduction service', 'External. Verify the deduction in Spoolman.']);
++		} else if (e.accounting_owner === 'spooler') {
++			f.push(['Deduction service', 'Spooler']);
++		}
+ 		const layers = layerText(e);
+ 		if (layers) f.push(['Layers', layers.replace('/', ' / ')]);
+diff --git a/ws_handler.py b/ws_handler.py
+index 09167d7..3533920 100644
+--- a/ws_handler.py
++++ b/ws_handler.py
+@@ -4,4 +4,8 @@ Browser WebSocket handler: connection management and action dispatch.
+ 
+ import asyncio
++import copy
++
++import ledger
++from printaccount import load_active
+ import ipaddress
+ import json
+@@ -67,4 +71,5 @@ from discovery import discover_cc2_printers, discover_printers
+ from persistence import save_printers
+ from printers import PRINTER_TYPES, make_printer
++from printer_options import configure, endpoint
+ from tray_links import set_tray_link
+ 
+@@ -379,24 +384,98 @@ async def _handle_button_action(ws, action, msg, printer_id, loop) -> None:
+ 
+ 
+-async def handle_browser_message(ws, raw: str) -> None:
+-    try:
+-        msg = json.loads(raw)
+-    except Exception:
+-        return
++_settings_lock = asyncio.Lock()
++
++
++def _validate_text(msg: dict) -> None:
++    for key in ("ip", "name", "printer_type", "access_code"):
++        if key in msg and (not isinstance(msg[key], str) or any(ord(c) < 32 for c in msg[key])):
++            raise ValueError("Invalid printer settings")
++    if "auto_light" in msg and type(msg["auto_light"]) is not bool:
++        raise ValueError("Invalid light setting")
++
++
++def _check_address(pc) -> None:
++    if not _valid_ip_or_host(pc.ip):
++        raise ValueError("Invalid IP address or hostname")
++    if any(p.id != pc.id and endpoint(p) == endpoint(pc) for p in state.printers.values()):
++        raise ValueError("A printer with that address is already added")
++
++
++async def _update_settings(p, msg: dict) -> None:
++    # Validate a copy. Until the atomic file replacement succeeds the live
++    # driver, including its endpoint and credentials, must remain unchanged.
++    staged = copy.copy(p)
++    staged.ip = msg.get("ip", "").strip() or p.ip
++    staged.name = msg.get("name", "").strip() or p.name
++    staged.access_code = msg.get("access_code", "").strip() or p.access_code
++    if "auto_light" in msg:
++        staged.auto_light = msg["auto_light"] and p.supports_light
++    configure(staged, msg)
++    _check_address(staged)
++    handover = p.accounting_owner != staged.accounting_owner
++    reconnect = (staged.ip != p.ip or staged.access_code != p.access_code
++                 or getattr(staged, "moonraker_port", None) != getattr(p, "moonraker_port", None))
++    if handover and not p.can_change_accounting_owner():
++        raise ValueError("Change deductions only when connected and idle")
++    async with p._transition_lock:
++        if handover:
++            if await asyncio.to_thread(ledger.has_unsettled, p.id):
++                raise ValueError("Check the ledger and resolve outstanding deductions first")
++            if await asyncio.to_thread(load_active, p.id) is not None:
++                raise ValueError("Resolve the saved print before changing deductions")
++            if not p.can_change_accounting_owner(ignore_lock=True):
++                raise ValueError("Change deductions only when connected and idle")
++        if reconnect and p._acct is not None:
++            raise ValueError("Wait until the print finishes before reconnecting")
++        await asyncio.to_thread(save_printers, {**state.printers, p.id: staged})
++        p.name, p.ip, p.access_code = staged.name, staged.ip, staged.access_code
++        p.auto_light, p.accounting_owner = staged.auto_light, staged.accounting_owner
++        if p.printer_type == "moonraker":
++            p.moonraker_port = staged.moonraker_port
++        if reconnect:
++            p.stop()
++            p.connected = False
++            p._task = asyncio.create_task(p.start())
++    await p._broadcast_state()
+ 
+-    action     = msg.get("action")
+-    printer_id = msg.get("printer_id")
+-    printer    = state.printers.get(printer_id)
+-    loop       = asyncio.get_running_loop()
+ 
+-    need = ACTION_PERMISSIONS.get(action, DEFAULT_ACTION_PERMISSION)
+-    if not _ws_has(ws, need):
+-        await ws.send(json.dumps({"type": "error", "message": "You don't have permission to do that."}))
++async def _manage_printers(ws, msg: dict) -> None:
++    action = msg["action"]
++    printer_id = msg.get("printer_id") or ""
++    loop = asyncio.get_running_loop()
++    _validate_text(msg)
++    if action in ("remove_printer", "update_printer"):
++        p = state.printers.get(printer_id)
++        if p is None or not _ws_can_see(ws, printer_id):
++            raise ValueError("Printer not found")
++        if action == "update_printer":
++            await _update_settings(p, msg)
++            return
++        await asyncio.to_thread(save_printers, {k: v for k, v in state.printers.items() if k != printer_id})
++        state.printers.pop(printer_id)
++        p.stop()
++        orphans = [b["id"] for b in buttons.list_buttons() if b.get("placement") == printer_id]
++        for button_id in orphans:
++            buttons.remove_button(button_id)
++        await state.broadcast_to_browsers({"type": "printer_removed", "printer_id": printer_id})
++        if orphans:
++            await state.broadcast_to_browsers({"type": "buttons_changed"})
+         return
+ 
+-    if action == "list_printers":
+-        for p in state.printers.values():
+-            if _ws_can_see(ws, p.id):
+-                await ws.send(json.dumps({"type": "printer_update", "printer": p.to_dict()}))
++    if action == "add_printer":
++        ip = msg.get("ip", "").strip()
++        name = msg.get("name", "").strip() or f"Printer {len(state.printers) + 1}"
++        ptype = msg.get("printer_type", "cc1")
++        if ptype not in PRINTER_TYPES:
++            raise ValueError("Unknown printer type")
++        pid = uuid.uuid4().hex
++        pc = make_printer(ptype, pid, ip, name, access_code=msg.get("access_code", "").strip())
++        configure(pc, msg)
++        _check_address(pc)
++        pc.auto_light = bool(msg.get("auto_light")) and pc.supports_light
++        await asyncio.to_thread(save_printers, {**state.printers, pid: pc})
++        state.printers[pid] = pc
++        pc._task = asyncio.create_task(pc.start())
++        await ws.send(json.dumps({"type": "info", "message": "Printer added"}))
+         return
+ 
+@@ -411,16 +490,19 @@ async def handle_browser_message(ws, raw: str) -> None:
+         )
+ 
+-        new_count = 0
++        added = {}
+         for dev in cc1_found:
+             pid = dev.get("MainboardID") or dev.get("SerialNumber") or dev.get("_ip")
+-            if pid not in state.printers:
++            if pid not in state.printers and pid not in added:
+                 name = dev.get("Name") or dev.get("MachineName") or f"Printer {len(state.printers)+1}"
+                 ip   = dev.get("MainboardIP") or dev.get("_ip")
+                 pc   = make_printer("cc1", pid, ip, name, mainboard_id=pid)
+-                state.printers[pid] = pc
++                if ip and ip not in known_ips:
++                    added[pid] = pc
++                    known_ips.add(ip)
++        if added:
++            await asyncio.to_thread(save_printers, {**state.printers, **added})
++            state.printers.update(added)
++            for pc in added.values():
+                 pc._task = asyncio.create_task(pc.start())
+-                new_count += 1
+-        if new_count:
+-            await loop.run_in_executor(None, save_printers, state.printers)
+ 
+         total = len(cc1_found) + len(cc2_ips)
+@@ -430,71 +512,39 @@ async def handle_browser_message(ws, raw: str) -> None:
+         return
+ 
+-    if action == "add_printer":
+-        ip           = msg.get("ip", "").strip()
+-        name         = msg.get("name", f"Printer {len(state.printers)+1}").strip()
+-        printer_type = msg.get("printer_type", "cc1")
+-        access_code  = msg.get("access_code", "").strip()
+-        if not ip:
+-            await ws.send(json.dumps({"type": "error", "message": "IP address required"}))
+-            return
+-        if not _valid_ip_or_host(ip):
+-            await ws.send(json.dumps({"type": "error", "message": "Invalid IP address or hostname"}))
+-            return
+-        if printer_type not in PRINTER_TYPES:
+-            await ws.send(json.dumps({"type": "error", "message": f"Unknown printer type: {printer_type}"}))
+-            return
+-        if any(p.ip == ip for p in state.printers.values()):
+-            await ws.send(json.dumps({"type": "info", "message": "A printer with that IP is already added"}))
+-            return
+-        pid = uuid.uuid4().hex
+-        pc = make_printer(printer_type, pid, ip, name, access_code=access_code)
+-        pc.auto_light = bool(msg.get("auto_light")) and pc.supports_light
+-        state.printers[pid] = pc
+-        pc._task = asyncio.create_task(pc.start())
+-        await loop.run_in_executor(None, save_printers, state.printers)
+-        await ws.send(json.dumps({"type": "info", "message": f"Adding {name} ({ip})…"}))
++
++async def handle_browser_message(ws, raw: str) -> None:
++    try:
++        msg = json.loads(raw)
++    except Exception:
+         return
+ 
+-    if action == "remove_printer":
+-        p = state.printers.pop(printer_id, None)
+-        if p:
+-            p.stop()
+-        # Its buttons go with it: a button placed on a removed printer would be
+-        # invisible, un-fireable and still count against the caps.
+-        orphans = [b["id"] for b in buttons.list_buttons() if b.get("placement") == printer_id]
+-        for button_id in orphans:
+-            buttons.remove_button(button_id)
+-        await loop.run_in_executor(None, save_printers, state.printers)
+-        await state.broadcast_to_browsers({"type": "printer_removed", "printer_id": printer_id})
+-        if orphans:
+-            await state.broadcast_to_browsers({"type": "buttons_changed"})
++    if (not isinstance(msg, dict) or not isinstance(msg.get("action"), str)
++            or (msg.get("printer_id") is not None and not isinstance(msg["printer_id"], str))):
++        await ws.send(json.dumps({"type": "error", "message": "Invalid request"}))
+         return
++    action     = msg["action"]
++    printer_id = msg.get("printer_id") or ""
++    printer    = state.printers.get(printer_id)
++    loop       = asyncio.get_running_loop()
+ 
+-    if action == "update_printer":
+-        p = state.printers.get(printer_id)
+-        if not p:
+-            return
+-        new_name = msg.get("name", "").strip()
+-        if new_name:
+-            p.name = new_name
+-        needs_reconnect = False
+-        new_ip = msg.get("ip", "").strip()
+-        if new_ip and new_ip != p.ip:
+-            if any(q.ip == new_ip for q in state.printers.values() if q is not p):
+-                await ws.send(json.dumps({"type": "error", "message": "A printer with that IP is already added"}))
+-                return
+-            p.ip = new_ip
+-            needs_reconnect = True
+-        new_code = msg.get("access_code", "").strip()
+-        if new_code and new_code != p.access_code:
+-            p.access_code = new_code
+-            needs_reconnect = True
+-        if "auto_light" in msg:
+-            p.auto_light = bool(msg["auto_light"]) and p.supports_light
+-        if needs_reconnect:
+-            p.stop()
+-            p._task = asyncio.create_task(p.start())
+-        await loop.run_in_executor(None, save_printers, state.printers)
+-        await p._broadcast_state()
++    need = ACTION_PERMISSIONS.get(action, DEFAULT_ACTION_PERMISSION)
++    if not _ws_has(ws, need):
++        await ws.send(json.dumps({"type": "error", "message": "You don't have permission to do that."}))
++        return
++
++    if action == "list_printers":
++        for p in state.printers.values():
++            if _ws_can_see(ws, p.id):
++                await ws.send(json.dumps({"type": "printer_update", "printer": p.to_dict()}))
++        return
++
++    if action in ("discover", "add_printer", "update_printer", "remove_printer"):
++        async with _settings_lock:
++            try:
++                await _manage_printers(ws, msg)
++            except ValueError as exc:
++                await ws.send(json.dumps({"type": "error", "message": str(exc)}))
++            except OSError:
++                await ws.send(json.dumps({"type": "error", "message": "Cannot read or save printer settings"}))
+         return
+ 
