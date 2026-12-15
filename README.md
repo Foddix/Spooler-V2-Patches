@@ -93,3 +93,15 @@ staged checkout. Never apply to production or live inventory.
 - [ELEGOO Link](https://github.com/elegooofficial/elegoo-link) and [ELEGOO Slicer](https://github.com/elegooofficial/ElegooSlicer) — protocol and slicer context, not additional dependencies.
 
 These references do not imply endorsement or proven integration.
+
+## Local finalization journal candidate
+
+The `review/finalization-journal` branch additionally stages `patches/finalization-review.patch`
+after the hardening patch. It introduces an isolated, replayable journal with actual
+history, maintenance, ledger and active-state persistence targets and synthetic
+fault injection. **The printer transition path is not yet wired to this journal.**
+No crash-recovery or production claim is made for Spooler as a whole. Further work
+must integrate the transition path, reconcile legacy partial jobs, ensure queue
+and UI behavior, test retention and backup/restore, and qualify power loss and
+external writers. Reverse supplemental patches in reverse order before using
+the original reverse helper. Keep test data disposable.

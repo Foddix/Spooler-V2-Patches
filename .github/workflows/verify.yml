@@ -36,6 +36,10 @@ jobs:
         run: |
           git -C source apply --index --check --whitespace=error ../patches/hardening-review.patch
           git -C source apply --index --whitespace=error ../patches/hardening-review.patch
+      - name: Apply journal candidate
+        run: |
+          git -C source apply --index --check --whitespace=error ../patches/finalization-review.patch
+          git -C source apply --index --whitespace=error ../patches/finalization-review.patch
       - name: Test the backend on synthetic records
         working-directory: source
         run: |

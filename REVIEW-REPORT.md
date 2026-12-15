@@ -230,3 +230,21 @@ Full upstream regressions, error propagation through ledger callers, distributed
 writer coordination, crash-consistent finalization, endpoint and handover
 races, migration/downgrade and hardware validation remain open. No new release
 or production use is authorized. The review workflow now covers review branches.
+
+## Hardening CI and journal follow-up — 2026-12-15
+
+Verified GitHub Actions run 49440296500 for commit 94328c90: 7 release-guard
+unit tests, original apply/reverse and supplemental apply checks, Ruff,
+Mypy (64 source files), 1,938 backend tests passed (2 warnings), 153 frontend
+tests, frontend check/build, and isolated Docker smoke test succeeded.
+The two warnings have not yet been individually investigated.
+
+This separate journal candidate introduces an immutable local plan, durable
+phase markers, idempotent history and maintenance writes, ledger identity
+checks, pending-ledger retention, and guarded removal of active state. The
+new fault-injection tests exercise actual storage modules. CI for this revision
+has not yet been verified. No printer transition hook is connected: existing
+jobs still use the old finalization path. This is an incremental qualification
+step, not a complete fix for SPL-004 or an end-to-end exactly-once guarantee.
+Queue/UI effects, process and power loss, retention, migration/downgrade and
+external writer integration remain open.

@@ -19,3 +19,4 @@
 !/.github/workflows/
 !/.github/workflows/verify.yml
 !/patches/hardening-review.patch
+!/patches/finalization-review.patch
