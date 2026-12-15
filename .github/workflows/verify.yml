@@ -40,6 +40,10 @@ jobs:
         run: |
           git -C source apply --index --check --whitespace=error ../patches/finalization-review.patch
           git -C source apply --index --whitespace=error ../patches/finalization-review.patch
+      - name: Apply transition integration candidate
+        run: |
+          git -C source apply --index --check --whitespace=error ../patches/finalization-integration.patch
+          git -C source apply --index --whitespace=error ../patches/finalization-integration.patch
       - name: Test the backend on synthetic records
         working-directory: source
         run: |

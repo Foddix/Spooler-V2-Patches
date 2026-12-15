@@ -105,3 +105,15 @@ must integrate the transition path, reconcile legacy partial jobs, ensure queue
 and UI behavior, test retention and backup/restore, and qualify power loss and
 external writers. Reverse supplemental patches in reverse order before using
 the original reverse helper. Keep test data disposable.
+
+## Transition integration candidate
+
+The `review/finalization-integration` branch adds a fourth patch, `patches/finalization-integration.patch`,
+which wires the journal into normal completion and orphan recovery. A pending plan
+is replayed before accepting another print transition. The final amounts and local
+writer are frozen, and external jobs cannot create local debit rows. Synthetic
+adapter restart tests cover the four phase boundaries and a same-name next job.
+This branch is experimental and awaiting CI, not an installation recommendation.
+Queue notifications and device-side effects are not covered by the local journal;
+backup/restore, hardware, process-level storage durability, writer handover and
+unknown-spool attribution still need qualification.

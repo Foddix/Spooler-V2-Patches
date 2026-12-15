@@ -248,3 +248,17 @@ jobs still use the old finalization path. This is an incremental qualification
 step, not a complete fix for SPL-004 or an end-to-end exactly-once guarantee.
 Queue/UI effects, process and power loss, retention, migration/downgrade and
 external writer integration remain open.
+
+## Printer transition integration candidate
+
+This follow-up wires the local journal into both normal end-of-print and orphan
+finalization. Pending plans are replayed before processing subsequent status
+samples, and a pending/corrupt journal blocks accounting handover. The active
+adapter is detached before recovery clears its active record. Service mutations
+use strict loading to avoid discarding damaged receipt data. Added adapter-level
+synthetic restart regressions at each phase checkpoint with changed density, tray
+links and telemetry, plus a same-filename next print and corrupt journal handover.
+CI is not yet verified. No production, device or remote accounting tests were
+performed. Queue events, light/snapshot choreography, backup/restore coordination,
+power-loss durability, unknown-spool coalescing and cross-service writer guarantees
+remain outside this candidate's demonstrated scope.

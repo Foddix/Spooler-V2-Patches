@@ -1,0 +1,381 @@
+diff --git a/printers/base.py b/printers/base.py
+--- a/printers/base.py
++++ b/printers/base.py
+@@ -17,7 +17,7 @@
+ from capabilities import CONTROL_CAPABILITIES
+ from features import is_enabled
+ from persistence import (
+-    FILAMENT_DENSITY, append_history, filament_mm_to_grams, load_history, save_snapshot,
++    FILAMENT_DENSITY, filament_mm_to_grams, save_snapshot,
+     update_history_entry,
+ )
+ from printers.protocol import decode_printinfo
+@@ -25,11 +25,12 @@
+ from push import load_notif_settings
+ from snapshot import grab_jpeg
+ import firmware
++import finalization
+ import ledger
+ import service
+ import dataset
+ import spaghetti
+-from printaccount import PrintAccounting, clear_active, load_active, save_active
++from printaccount import PrintAccounting, load_active, save_active
+ from spoolman import get_spool_density, last_spool_info
+ 
+ log = logging.getLogger(__name__)
+@@ -371,7 +372,7 @@
+         self._acct: PrintAccounting | None = None
+         self._transition_lock = asyncio.Lock()
+         self._accounting_status_fresh = False
+-        self._pending_ledger: tuple[PrintAccounting, list, int] | None = None
++        self._finalization_pending = False
+         # (filename, monotonic_at, metadata) — one small cache read per new
+         # filename / minute, never one per browser broadcast; the planned
+         # grams and the slicer pauses both come out of it.
+@@ -735,7 +736,7 @@
+         """Only hand over an observed idle machine with no job in flight."""
+         return (self.connected and self._machine_idle() and self._accounting_status_fresh
+                 and (ignore_lock or not self._transition_lock.locked())
+-                and self._pending_ledger is None
++                and not self._finalization_pending and not finalization.has_pending(self.id)
+                 and self._last_print_status in _END_STATUSES
+                 and self._decoded_printinfo().get("Status") in _END_STATUSES
+                 and self._acct is None and self._pending_job_id is None and self._pending_owner is None)
+@@ -889,7 +890,7 @@
+ 
+     def _save_accounting(self, force: bool = False) -> None:
+         a = self._acct
+-        if a is None:
++        if a is None or self._finalization_pending:
+             return
+         now = time.monotonic()
+         if not force and now - self._acct_saved_at < 20 and abs(a.total_mm() - self._acct_saved_mm) < 50:
+@@ -938,6 +939,7 @@
+         loop = asyncio.get_running_loop()
+         density = await loop.run_in_executor(None, get_spool_density, self.id)
+         rows, used = self._spool_usage(saved, density)
++        entry = None
+         if saved.filename or filament_mm > 0:
+             filament_g = filament_mm_to_grams(filament_mm, density)
+             reason = self.state_reason
+@@ -976,22 +978,11 @@
+                 entry["material"] = info["material"]
+             if info.get("vendor"):
+                 entry["vendor"] = info["vendor"]
+-            # A crash between the append and clear_active() leaves this entry in
+-            # place; the retry must not append the same print twice.
+-            history = await asyncio.to_thread(load_history)
+-            if not any(e.get("id") == saved.print_id for e in history):
+-                # The queue labels it from its own job id, like any other entry.
+-                await state.publish_now("print_logging", printer_id=self.id, data={"entry": entry})
+-                await loop.run_in_executor(None, append_history, entry)
+-                state.publish("print_record_changed", printer_id=self.id,
+-                              data={"print_id": entry["id"]})
+-                await state.broadcast_to_browsers({"type": "history_entry", "entry": entry})
+-                if print_time > 0:
+-                    service.add_print_time(self.id, print_time)
+-                    self._announce_service_due()
+-        await self._record_deductions(saved, rows, note="The print ended while Spooler was not running; "
+-                                                       "this is the amount seen before it stopped.")
+-        clear_active(self.id)
++            await state.publish_now("print_logging", printer_id=self.id, data={"entry": entry})
++        end_status = 9 if end_state == "complete" else (14 if end_state == "error" else 8)
++        await self._prepare_finalization(saved, entry, rows, end_status,
++                                         note="The print ended while Spooler was not running; "
++                                              "this is the amount seen before it stopped.")
+         log.info(f"[Printer {self.name}] A print ended while Spooler was stopped; recorded its last known filament use")
+ 
+     def _spool_usage(self, acct: PrintAccounting, density: float) -> tuple[list, list]:
+@@ -1022,23 +1013,6 @@
+                 used.append({"id": spool_id, "g": grams})
+         return rows, used
+ 
+-    async def _record_deductions(self, acct: PrintAccounting, rows: list,
+-                                 note: str | None = None) -> None:
+-        """Gate new entries only. Retrying previous jobs remains the sender's job."""
+-        if acct.accounting_owner != "spooler" or not rows or not is_enabled("spoolman"):
+-            return
+-
+-        def write():
+-            for spool_id, grams, mm, st, reason in rows:
+-                ledger.add(acct.print_id, self.id, spool_id, grams, mm, status=st, reason=reason,
+-                           location=self.name, note=note)
+-        await asyncio.to_thread(write)
+-        if any(r[3] == "pending" for r in rows):
+-            ledger.kick()
+-        for spool_id, grams, mm, st, _reason in rows:
+-            log.info(f"[Ledger] {self.name}: {mm:.0f} mm / {grams} g -> "
+-                  f"{('spool ' + str(spool_id)) if spool_id is not None else 'unknown spool'} ({st})")
+-
+     async def request_file_list(self) -> bool:
+         from printers.protocol import CMD_LIST_FILES
+         return await self.send_cmd(CMD_LIST_FILES, {"Url": "/", "IsDir": True})
+@@ -1529,27 +1503,46 @@
+                       data={"reason": self.standalone_fault, "priority": "high"})
+ 
+     async def _check_print_transition(self) -> None:
+-        # A poll and a pushed status can both observe completion while the
+-        # first writer is awaiting I/O. Serialize each printer independently.
++        # A single printer transition owns finalization and its frozen amounts.
+         async with self._transition_lock:
+-            if self._pending_ledger is not None:
+-                await self._finish_saved_print()
++            if self._last_print_status is None or self._finalization_pending:
++                plan = await asyncio.to_thread(finalization.load, self.id)
++                if plan is not None:
++                    await self._resume_finalization(plan)
++                else:
++                    self._finalization_pending = False
+             await self._process_print_transition()
+ 
+-    async def _finish_saved_print(self) -> None:
+-        # A ledger write can fail after the history append. Retry only the
+-        # idempotent debit step on the next sample. After a process restart
+-        # the saved active print takes the normal orphan recovery path.
+-        if self._pending_ledger is None:
+-            return
+-        acct, rows, end_status = self._pending_ledger
+-        await self._record_deductions(acct, rows)
+-        clear_active(self.id)
+-        self._pending_ledger = None
+-        self._last_print_status = end_status
++    async def _prepare_finalization(self, acct: PrintAccounting, entry: dict | None,
++                                    rows: list, end_status: int, note: str | None = None) -> None:
++        # External accounting keeps history, not local deduction obligations.
++        frozen_rows = rows if acct.accounting_owner == "spooler" else []
++        self._finalization_pending = True
++        plan = await asyncio.to_thread(finalization.prepare, self.id, acct.print_id,
++                                       acct.accounting_owner, entry, frozen_rows,
++                                       end_status, self.name, note)
++        await self._resume_finalization(plan)
++
++    async def _resume_finalization(self, plan: dict) -> None:
++        self._finalization_pending = True
++        if self._acct is not None and self._acct.print_id != plan["print_id"]:
++            raise ValueError("A different print is active; finalization requires reconciliation")
++        # No background sample, tray change or shutdown hook may re-save the
++        # completed accounting while the journal clears its active record.
+         self._acct = None
++        completed = await asyncio.to_thread(finalization.resume, self.id)
++        if completed is None:
++            raise ValueError("Expected a pending finalization")
++        self._last_print_status = completed["end_status"]
+         self._current_print_owner = None
+         self._max_total_layer = self._max_current_layer = 0
++        self._finalization_pending = False
++        entry = completed["entry"]
++        if entry is not None:
++            state.publish("print_record_changed", printer_id=self.id,
++                          data={"print_id": entry["id"]})
++            self._announce_service_due()
++            await state.broadcast_to_browsers({"type": "history_entry", "entry": entry})
+ 
+     async def _process_print_transition(self) -> None:
+         pi = self._decoded_printinfo()
+@@ -1742,23 +1735,14 @@
+                     entry["vendor"] = info["vendor"]
+                 # Last word before it's saved: a queue job adds its reference, project and note.
+                 await state.publish_now("print_logging", printer_id=self.id, data={"entry": entry})
+-                await loop.run_in_executor(None, append_history, entry)
+-                # The record is readable now; announce it after the write, not
+-                # at print_ended (where it is still the running one).
+-                self._pending_ledger = (acct, rows, cur_status)
+-                state.publish("print_record_changed", printer_id=self.id,
+-                              data={"print_id": entry["id"]})
+-                service.add_print_time(self.id, print_time)
+-                self._announce_service_due()
++                await self._prepare_finalization(acct, entry, rows, cur_status)
+                 label = {"complete": "Completed", "error": "Error"}.get(end_state, "Cancelled")
+                 log.info(f"[History] {label}: {filename} – {filament_mm:.0f}mm / {filament_g}g"
+                       f" (density {density} g/cm³)")
+-                await state.broadcast_to_browsers({"type": "history_entry", "entry": entry})
+                 extras_started = True
+                 asyncio.create_task(self._finish_print_extras(entry["id"]))
+             if not extras_started:
+-                self._pending_ledger = (acct, [], cur_status)
+-            await self._finish_saved_print()
++                await self._prepare_finalization(acct, None, [], cur_status)
+ 
+         if event == "end" and not extras_started:
+             asyncio.create_task(self._finish_print_extras(None))   # no history entry, still switch the light off
+diff --git a/finalization.py b/finalization.py
+--- a/finalization.py
++++ b/finalization.py
+@@ -132,6 +132,13 @@
+         return {p["print_id"] for p in _read().values()}
+ 
+ 
++def has_pending(printer_id: str) -> bool:
++    try:
++        return load(printer_id) is not None
++    except (OSError, ValueError):
++        return True
++
++
+ def prepare(printer_id, print_id, owner, entry, rows, end_status, location, note=None):
+     """Freeze amounts before history, maintenance or ledger writes.
+ 
+@@ -208,6 +215,9 @@
+         plan = load(printer_id)
+         if plan is None:
+             return None
++        active = printaccount.load_active(printer_id)
++        if active is not None and active.print_id != plan["print_id"]:
++            raise ValueError("Active print identity changed; finalization requires reconciliation")
+         entry = plan["entry"]
+         if plan["phase"] == 0:
+             if entry is not None:
+diff --git a/service.py b/service.py
+--- a/service.py
++++ b/service.py
+@@ -79,7 +79,7 @@
+     if not 0 <= hours <= 1_000_000:
+         raise ServiceError("The hours are out of range.")
+     with _lock:
+-        d = _load()
++        d = _load(strict=True)
+         delta = hours - print_hours(printer_id, data=d)
+         d["seconds"][printer_id] = int(hours * 3600)
+         for t in d["tasks"]:
+@@ -96,7 +96,7 @@
+     except (TypeError, ValueError):
+         return
+     with _lock:
+-        d = _load()
++        d = _load(strict=True)
+         if printer_id in d["seconds"]:
+             d["seconds"][printer_id] += seconds
+         else:
+@@ -226,7 +226,7 @@
+     if not 1 <= interval <= (3650 if unit == "days" else 100000):
+         raise ServiceError(f"The number of {unit} is out of range.")
+     with _lock:
+-        d = _load()
++        d = _load(strict=True)
+         if len(d["tasks"]) >= MAX_TASKS:
+             raise ServiceError("Too many reminders.")
+         now = time.time()
+@@ -242,7 +242,7 @@
+ 
+ def delete_task(task_id: str) -> bool:
+     with _lock:
+-        d = _load()
++        d = _load(strict=True)
+         n = len(d["tasks"])
+         d["tasks"] = [t for t in d["tasks"] if t.get("id") != task_id]
+         if len(d["tasks"]) == n:
+@@ -264,7 +264,7 @@
+         raise ServiceError("The date must look like 2026-10-11.")
+     note = _clean_text(note, 500)
+     with _lock:
+-        d = _load()
++        d = _load(strict=True)
+         hours = print_hours(printer_id, data=d)
+         if len(d["log"]) >= MAX_LOG:
+             raise ServiceError("The logbook is full.")
+@@ -280,7 +280,7 @@
+ 
+ def delete_log(entry_id: str) -> bool:
+     with _lock:
+-        d = _load()
++        d = _load(strict=True)
+         n = len(d["log"])
+         d["log"] = [e for e in d["log"] if e.get("id") != entry_id]
+         if len(d["log"]) == n:
+@@ -294,7 +294,7 @@
+     yet; they are marked announced, so each is returned once per round."""
+     out = []
+     with _lock:
+-        d = _load()
++        d = _load(strict=True)
+         hours = print_hours(printer_id, data=d)
+         changed = False
+         for t in d["tasks"]:
+diff --git a/tests/test_accounting_owner_candidate.py b/tests/test_accounting_owner_candidate.py
+--- a/tests/test_accounting_owner_candidate.py
++++ b/tests/test_accounting_owner_candidate.py
+@@ -7,6 +7,8 @@
+ import pytest
+ 
+ import features
++import finalization
++import service
+ import ledger
+ import persistence
+ import printaccount
+@@ -265,3 +267,74 @@
+     await sample(p, 9, 1000)
+     [entry] = persistence.load_history()
+     assert entry["id"] == saved.print_id and not ledger.all_entries()
++
++@pytest.mark.parametrize("phase", [1, 2, 3, 4])
++async def test_real_transition_replays_frozen_plan_after_restart(printer, monkeypatch, phase):
++    p = printer(owner="spooler")
++    service.set_print_hours(p.id, 1)
++    await sample(p, 0)
++    await sample(p, 13)
++    await sample(p, 13, 600)
++    p._on_tray_change(2)
++    print_id = p._acct.print_id
++    original = finalization._advance
++
++    def stop_after_effect(plan, next_phase):
++        if next_phase == phase:
++            raise OSError("synthetic process interruption")
++        return original(plan, next_phase)
++
++    with monkeypatch.context() as m:
++        m.setattr(finalization, "_advance", stop_after_effect)
++        with pytest.raises(OSError):
++            await sample(p, 9, 1600, tray=1)
++    frozen = finalization.load(p.id)
++    assert frozen["print_id"] == print_id
++    assert not p.can_change_accounting_owner()
++    # A new adapter has no volatile accounting. Changed density, link and
++    # closing telemetry must not affect the frozen rows.
++    q = printer(owner="external")
++    monkeypatch.setattr(base, "get_spool_density", lambda _: 2.0)
++    state.tray_map[q.id] = {"0": 99, "1": 98}
++    await sample(q, 9, 9999, tray=1)
++    assert finalization.load(q.id) is None
++    assert printaccount.load_active(q.id) is None
++    [entry] = persistence.load_history()
++    assert entry["id"] == print_id
++    assert entry["filament_mm"] == 1600
++    assert sorted((row["spool_id"], row["grams"], row["mm"]) for row in ledger.all_entries()) == [
++        (1, 1.8, 600), (2, 3.0, 1000)]
++    await sample(q, 9, 9999, tray=1)
++    assert len(persistence.load_history()) == 1
++    assert len(ledger.all_entries()) == 2
++
++
++async def test_recovered_plan_then_new_print_with_same_filename(printer, monkeypatch):
++    p = printer(owner="spooler")
++    await sample(p, 0)
++    await sample(p, 13)
++    await sample(p, 13, 600)
++    old_id = p._acct.print_id
++
++    with monkeypatch.context() as m:
++        def stop(*args):
++            raise OSError("synthetic interruption")
++        m.setattr(finalization, "resume", stop)
++        with pytest.raises(OSError):
++            await sample(p, 9, 1000)
++    q = printer(owner="external")
++    await sample(q, 13, 20)
++    assert q._acct is not None and q._acct.print_id != old_id
++    assert q._acct.accounting_owner == "external"
++    await sample(q, 9, 500)
++    history = persistence.load_history()
++    assert {row["accounting_owner"] for row in history} == {"spooler", "external"}
++    assert len(ledger.all_entries()) == 1
++
++
++async def test_corrupt_pending_journal_blocks_handover(printer):
++    p = printer()
++    await sample(p, 0)
++    assert p.can_change_accounting_owner()
++    finalization._file().write_text("{")
++    assert not p.can_change_accounting_owner()
