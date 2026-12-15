@@ -6,9 +6,11 @@ verbatim from [upstream](https://github.com/spooler-v2/spooler-v2/blob/6d68565a2
 Git blob `0ad25db4bd1d86c452db3f9602ccdbe172438f52`. Keep all upstream
 copyright, license, attribution, warranty and third-party notices.
 
-Foddix modified this version on 2026-12-15. It changes printer settings,
+Foddix modified this version on 2026-12-15 and 2026-12-16. It changes printer settings,
 filament accounting, Moonraker HTTP transport, firmware display and tests.
-It continues the private review candidates prepared with ChatGPT.
+The correction adds stricter state validation, replay safeguards, scoped
+ledger responses and outage handling. It integrates review candidates
+prepared with ChatGPT.
 The published upstream revision supplies the underlying source. The local
 deployment was compared for behavior only. No private bind-mounted files,
 configuration, vendor code, third-party executables or compiled bundles are
@@ -19,7 +21,8 @@ endorsement.
 ## Corresponding Source
 
 For this exact review version, obtain the [complete upstream source](https://github.com/spooler-v2/spooler-v2/tree/6d68565a2a367c856c5a065a0552f91b8c1abe17)
-and this repository at the [review tag](https://github.com/Foddix/Spooler-V2-Patches/tree/v0.2.0-review.1).
+and this repository at the [corrective branch](https://github.com/Foddix/Spooler-V2-Patches/tree/review/spooler-state-ledger).
+Record and retain the exact commit used for a build. A branch can advance.
 The [build and assembly instructions](README.md) produce the modified source
 including the upstream build files and dependency lock. The source offer in
 the modified footer links here. This delivery contains only source changes.

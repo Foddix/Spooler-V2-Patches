@@ -8,8 +8,8 @@ import sys
 
 BASE = "6d68565a2a367c856c5a065a0552f91b8c1abe17"
 ORIGINAL = "4f732b7877426e07ef3d318eb824ca02e1d677ab"
-PATCHED = "6cd640bb2eb6ad2eb30ac9002cffe4fe4a1a1b2b"
-PATCH_SHA = "e8bce0cbe361d67e7d84efe9b0e56ca5b74130771e3b17edd3af16e1747c0cfa"
+PATCHED = "cb25883caf704bf5bc7bcb180ddc667ba4b14d30"
+PATCH_SHA = "4ea1e83be95534d735f048c9af8fff943fd397134a77d505aba905842657dedf"
 PATCH = Path(__file__).resolve().parent / "patches/spooler.patch"
 
 

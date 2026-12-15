@@ -15,6 +15,7 @@
 !/patches/spooler.patch
 !/docs/
 !/docs/TECHNICAL.md
+!/docs/RELATED-PROJECTS.md
 !/.github/
 !/.github/workflows/
 !/.github/workflows/verify.yml

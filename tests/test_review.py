@@ -18,7 +18,10 @@ class ReviewTests(unittest.TestCase):
         delta = review.PATCH.read_bytes()
         self.assertEqual(hashlib.sha256(delta).hexdigest(), review.PATCH_SHA)
         self.assertNotIn(b"GIT binary patch", delta)
-        self.assertEqual(delta.count(b"diff --git a/"), 36)
+        self.assertEqual(delta.count(b"diff --git a/"), 47)
+        self.assertIn(b"diff --git a/tests/test_ledger_recovery.py ", delta)
+        self.assertNotIn(b"test_ledger_adapter.py", delta)
+        self.assertNotIn(b"diff --git a/LICENSE ", delta)
 
     def test_wrong_base_rejected(self):
         with patch("review.git", return_value=b"wrong"), self.assertRaisesRegex(ValueError, "revision"):

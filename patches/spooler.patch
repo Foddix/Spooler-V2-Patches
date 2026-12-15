@@ -2,7 +2,8 @@ diff --git a/docs/external-api.md b/docs/external-api.md
 index cc7b416..199f6b7 100644
 --- a/docs/external-api.md
 +++ b/docs/external-api.md
-@@ -185,4 +185,9 @@ chosen from the length of the period; `series` has one entry per bucket includin
+@@ -184,6 +184,11 @@ chosen from the length of the period; `series` has one entry per bucket includin
+ 
  ### `GET /printers`
  
 +With `?include=accounting` each visible item also includes `accounting_owner` (`spooler` or `external` for new jobs),
@@ -12,16 +13,20 @@ index cc7b416..199f6b7 100644
 +
  Your printers: `id`, `name`, `type` (`cc1`, `cc2`, `prusa`, `moonraker`), `connected` and `state`. No addresses or
  access codes. While a printer is disconnected, `offline_reason` says why as a short code — `refused`, `timeout`,
+ `unreachable`, `auth`, `silent` (no status for the protocol's liveness window) or `error` — and `offline_since` is the
 diff --git a/firmware.py b/firmware.py
-index ea10f7f..c171c1d 100644
+index ea10f7f..7308c73 100644
 --- a/firmware.py
 +++ b/firmware.py
-@@ -25,6 +25,12 @@ def _load() -> dict:
+@@ -24,8 +24,16 @@ def _load() -> dict:
+         return {}
  
  
 +def reported_version(version) -> str | None:
 +    """Keep the original case for display and suppress missing readings."""
-+    value = str(version or "").strip()
++    if not isinstance(version, str):
++        return None
++    value = version.strip()
 +    return None if value in ("", "?") else value
 +
 +
@@ -30,21 +35,25 @@ index ea10f7f..c171c1d 100644
 +    return (reported_version(version) or "").lower()
  
  
-@@ -44,4 +50,6 @@ def is_tested(printer_type: str, version) -> bool | None:
+ def _entry(printer_type: str) -> dict:
+@@ -43,6 +51,8 @@ def is_tested(printer_type: str, version) -> bool | None:
+ 
  def note_for(printer_type: str, version) -> str | None:
      v = _norm(version)
 +    if not v:
 +        return None
      notes = _entry(printer_type).get("notes") or {}
      for pattern, text in notes.items():
-@@ -59,5 +67,5 @@ def _seen_file():
+         if fnmatch.fnmatchcase(v, _norm(pattern)):
+@@ -58,17 +68,20 @@ def _seen_file():
+ 
  def last_seen(printer_id: str) -> str | None:
      try:
 -        return (json.loads(_seen_file().read_text()) or {}).get(printer_id)
 +        return reported_version((json.loads(_seen_file().read_text()) or {}).get(printer_id))
      except Exception:
          return None
-@@ -65,4 +73,7 @@ def last_seen(printer_id: str) -> str | None:
+ 
  
  def remember(printer_id: str, version: str) -> None:
 +    known = reported_version(version)
@@ -52,17 +61,100 @@ index ea10f7f..c171c1d 100644
 +        return
      try:
          data = json.loads(_seen_file().read_text())
-@@ -71,4 +82,4 @@ def remember(printer_id: str, version: str) -> None:
+         if not isinstance(data, dict):
+             data = {}
      except Exception:
          data = {}
 -    data[printer_id] = version
 +    data[printer_id] = known
      persistence._atomic_write(_seen_file(), json.dumps(data))
 diff --git a/http_external.py b/http_external.py
-index 8fe3732..ec4d76f 100644
+index 8fe3732..0a967d8 100644
 --- a/http_external.py
 +++ b/http_external.py
-@@ -363,4 +363,8 @@ class ExternalRoutesMixin(HandlerBase):
+@@ -32,6 +32,10 @@ log = logging.getLogger(__name__)
+ EXTERNAL_MAX_BODY = 16 * 1024  # the external API only ever takes a few bytes of JSON
+ 
+ 
++LEDGER_ERRORS = (OSError, ValueError, RecursionError, OverflowError)
++LEDGER_UNAVAILABLE = "Deduction ledger unavailable. Check storage and verify prior deductions before retrying."
++
++
+ class ExternalRoutesMixin(HandlerBase):
+     def _stats_params(self):
+         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+@@ -43,31 +47,62 @@ class ExternalRoutesMixin(HandlerBase):
+         loop = http_common.ws_loop()
+         if loop is not None:
+             asyncio.run_coroutine_threadsafe(
+-                state.broadcast_to_browsers({"type": "ledger_update", **ledger.summary()}), loop)
++                # Each browser reloads its own visible subset. Never re-read
++                # the ledger after committing a mutation to form its response.
++                state.broadcast_to_browsers({"type": "ledger_update"}), loop)
+ 
+     @requires_feature("spoolman")
+     def _handle_ledger_list(self):
+         """Deductions not (yet) taken by Spoolman, plus recent ones that were
+         discarded, so it is visible when filament use wasn't counted."""
++        try:
++            # One snapshot for both the list and the counts, scoped like history.
++            entries = self._visible_history(ledger.all_entries())
++            summary = ledger.summary(entries)
++        except LEDGER_ERRORS:
++            self._json({"error": LEDGER_UNAVAILABLE}, 503)
++            return
+         names = {p.id: p.name for p in state.printers.values()}
+-        files = {e.get("id"): e.get("filename") for e in load_history()}
++        files = {(e.get("printer_id"), e.get("id")): e.get("filename") for e in load_history()}
+         cutoff = time.time() - 30 * 86400
+         items = []
+-        for e in ledger.all_entries():
++        for e in entries:
+             keep = e["status"] in ledger.UNSENT or (e["status"] == "discarded" and e.get("created_at", 0) >= cutoff)
+             if not keep:
+                 continue
+             items.append({**e, "printer_name": names.get(e.get("printer_id")) or e.get("location"),
+-                          "filename": files.get(e.get("history_id"))})
++                          "filename": files.get((e.get("printer_id"), e.get("history_id")))})
+         items.sort(key=lambda x: x.get("created_at", 0), reverse=True)
+-        self._json({"summary": ledger.summary(), "items": items})
++        self._json({"summary": summary, "items": items})
+ 
+     @requires_feature("spoolman")
+     def _handle_ledger_action(self, action: str):
+-        self._read_body()
+         rest = urllib.parse.unquote(self.path[len("/api/spoolman-ledger/"):].split("?")[0])
+         eid = rest[:-len("/retry")] if action == "retry" else rest
+-        ok = ledger.retry_now(eid) if action == "retry" else (ledger.discard(eid, "Discarded by the user") or ledger.dismiss(eid))
++        # The response helper records paths on server errors. Keep row ids out.
++        self.path = "/api/spoolman-ledger"
++        try:
++            length = int(self.headers.get("Content-Length", 0))
++            if length < 0:
++                raise ValueError
++        except ValueError:
++            self._json({"error": "Invalid request length"}, 400)
++            return
++        if length and self._read_body() is None:  # handler already returned 413
++            return
++        try:
++            entry = ledger.get(eid)
++            ok = False
++            if entry and self._can_see_printer(entry["printer_id"]):
++                if action == "retry":
++                    ok = ledger.retry_now(eid)
++                elif entry["status"] == "discarded":
++                    ok = ledger.dismiss(eid)
++                else:
++                    ok = ledger.discard(eid, "Discarded by the user")
++        except LEDGER_ERRORS:
++            self._json({"error": LEDGER_UNAVAILABLE}, 503)
++            return
+         if not ok:
+             self._json({"error": "No such deduction waiting to be sent"}, 404)
+             return
+@@ -362,6 +397,10 @@ class ExternalRoutesMixin(HandlerBase):
+                 items.append({
                      "id": p.id, "name": p.name, "type": p.printer_type,
                      "connected": p.connected, "state": d.get("state"),
 +                    **({
@@ -71,39 +163,149 @@ index 8fe3732..ec4d76f 100644
 +                    } if one("include") == "accounting" else {}),
                      "offline_reason": d.get("offline_reason"),
                      "offline_since": d.get("offline_since"),
+                     "gcode_pauses": d.get("gcode_pauses") or [],
 diff --git a/ledger.py b/ledger.py
-index c181ed5..1000741 100644
+index c181ed5..d296f54 100644
 --- a/ledger.py
 +++ b/ledger.py
-@@ -39,12 +39,37 @@ def _file():
+@@ -9,7 +9,7 @@ trying until Spoolman has taken it, or a person decides what to do.
+ Rules that make it safe:
+ * The entry id is "<print id>:<spool id>", so the same print can never produce
+   two entries for the same spool, however often an end-of-print is seen.
+-* An entry is never sent twice: Spoolman's /use is not idempotent, so before
++* Spoolman's /use is not idempotent. To limit duplicate delivery, before
+   sending an entry is marked "sending". If Spooler stops mid-send, or Spoolman
+   goes silent after receiving the request, the outcome is unknown; those
+   entries stop and wait for a person (Retry / Discard) instead of guessing.
+@@ -17,6 +17,7 @@ Rules that make it safe:
+ """
+ 
+ import json
++import math
+ import logging
+ import threading
+ import time
+@@ -38,16 +39,132 @@ def _file():
+     return persistence.DATA_DIR / "spoolman_ledger.json"
  
  
 -def _load() -> list:
-+def _read_entries() -> list:
-+    """Absence is normal on first use. Never replace a damaged ledger with a new one."""
-     try:
-         data = json.loads(_file().read_text())
--        return data if isinstance(data, list) else []
--    except Exception:
-+    except FileNotFoundError:
-+        return []
-+    if not isinstance(data, list) or any(
-+        not isinstance(row, dict) or not isinstance(row.get("printer_id"), str)
-+        or not row["printer_id"] or row.get("status") not in STATUSES
-+        or not isinstance(row.get("id"), str) or not row["id"] for row in data
-+    ):
-+        raise ValueError("Invalid deduction ledger. Restore a verified backup before continuing.")
++def _ledger_unique_pairs(pairs):
++    obj = {}
++    for key, value in pairs:
++        if key in obj:
++            raise ValueError("Duplicate ledger key")
++        obj[key] = value
++    return obj
++
++
++def _ledger_reject_constant(_value):
++    raise ValueError("Non-finite ledger number")
++
++
++def _ledger_number(value):
++    if type(value) not in (int, float):
++        raise ValueError("Invalid ledger quantity")
++    try:
++        valid = math.isfinite(value) and value >= 0
++    except OverflowError:
++        valid = False
++    if not valid:
++        raise ValueError("Invalid ledger quantity")
++
++
++def _ledger_counter(value, optional=False):
++    if optional and value is None:
++        return
++    if type(value) is not int or value < 0:
++        raise ValueError("Invalid ledger counter or timestamp")
++
++
++def _validate_transition(row: dict) -> None:
++    status = row["status"]
++    sent, retry, attempts = row["sent_at"], row["next_try_at"], row["attempts"]
++    if (status == "sent") != (sent is not None):
++        raise ValueError("Invalid delivery timestamp")
++    if status == "pending" and retry is None:
++        raise ValueError("Pending deduction has no schedule")
++    if status in ("sent", "discarded", "dismissed") and retry is not None:
++        raise ValueError("Closed deduction still scheduled")
++    if status in ("sent", "sending", "failed") and not attempts:
++        raise ValueError("Missing delivery attempt")
++    if status == "sent" and (row["last_error"] is not None or row["spool_id"] is None):
++        raise ValueError("Invalid delivery receipt")
++    if status == "failed" and not row["last_error"]:
++        raise ValueError("Missing failure reason")
++    # Earlier writers kept the previous schedule while sending. Only
++    # recover_interrupted may release that claim, always to manual review.
++
++
++def _validate_ledger_entries(data):
++    required = {"id", "history_id", "printer_id", "spool_id", "grams", "mm",
++                "created_at", "status", "attempts", "last_error", "sent_at",
++                "next_try_at", "location", "note"}
++    if not isinstance(data, list):
++        raise ValueError("Invalid deduction ledger")
++    seen = set()
++    for row in data:
++        if not isinstance(row, dict) or required != row.keys():
++            raise ValueError("Incomplete deduction ledger row")
++        for field in ("id", "history_id", "printer_id"):
++            if not isinstance(row[field], str) or not row[field].strip() or any(ord(c) < 32 for c in row[field]):
++                raise ValueError("Invalid ledger identity")
++        if ":" in row["history_id"] or row["id"] in seen:
++            raise ValueError("Duplicate ledger entry identity")
++        seen.add(row["id"])
++        spool = row["spool_id"]
++        if spool is not None and not (type(spool) is int and spool >= 0) and not (
++                isinstance(spool, str) and spool.isascii() and spool.isdecimal() and len(spool) <= 19
++                and str(int(spool)) == spool):
++            raise ValueError("Invalid ledger spool identity")
++        # Unlinked rows keep their original :none key after later assignment.
++        prefix = row["history_id"] + ":"
++        if row["id"] not in (prefix + "none", prefix + str(spool if spool is not None else "none")):
++            raise ValueError("Inconsistent deduction identity")
++        if not isinstance(row["status"], str) or row["status"] not in STATUSES:
++            raise ValueError("Invalid deduction status")
++        for field in ("grams", "mm"):
++            _ledger_number(row[field])
++        for field in ("created_at", "attempts"):
++            _ledger_counter(row[field])
++        for field in ("sent_at", "next_try_at"):
++            _ledger_counter(row[field], optional=True)
++        for field in ("last_error", "location", "note"):
++            if row[field] is not None and not isinstance(row[field], str):
++                raise ValueError("Invalid ledger text")
++        _validate_transition(row)
 +    return data
 +
 +
-+def _load() -> list:
++def parse_ledger(text):
 +    try:
-+        return _read_entries()
-+    except (OSError, ValueError):
-+        log.error("Cannot read the deduction ledger. Check permissions and restore a verified backup.")
++        return _validate_ledger_entries(json.loads(
++            text, object_pairs_hook=_ledger_unique_pairs,
++            parse_constant=_ledger_reject_constant))
++    except (ValueError, OverflowError, RecursionError):
++        raise ValueError("Invalid deduction ledger. Restore a verified backup.") from None
++
++
++def _read_entries() -> list:
++    if _file().is_symlink():
++        raise ValueError("Unexpected ledger symlink")
+     try:
+-        data = json.loads(_file().read_text())
+-        return data if isinstance(data, list) else []
+-    except Exception:
++        return parse_ledger(_file().read_text())
++    except FileNotFoundError:
          return []
  
  
++def _load() -> list:
++    # Corruption/unavailability is not an empty inventory. Fail closed.
++    return _read_entries()
++
++
 +def has_unsettled(printer_id: str) -> bool:
 +    """Reject handover unless there is positive evidence the old queue is clear."""
 +    try:
@@ -115,26 +317,239 @@ index c181ed5..1000741 100644
 +
 +
  def _save(entries: list) -> None:
-     persistence._atomic_write(_file(), json.dumps(entries, indent=2), mode=0o600)
-@@ -74,5 +99,5 @@ def add(history_id: str, printer_id: str, spool_id, grams: float, mm: float, *,
+-    persistence._atomic_write(_file(), json.dumps(entries, indent=2), mode=0o600)
++    _validate_ledger_entries(entries)
++    persistence._atomic_write(_file(), json.dumps(entries, indent=2, allow_nan=False), mode=0o600)
+ 
+ 
+ def backoff_s(attempts: int) -> int:
+@@ -64,6 +181,10 @@ def add(history_id: str, printer_id: str, spool_id, grams: float, mm: float, *,
+     """Record a deduction. False (and nothing changes) if this print already
+     has an entry for that spool."""
+     now = now if now is not None else time.time()
++    if status not in ("pending", "discarded"):
++        raise ValueError("Invalid initial ledger status")
++    _ledger_number(grams)
++    _ledger_number(mm)
+     eid = entry_id(history_id, spool_id)
+     entry = {
+         "id": eid, "history_id": history_id, "printer_id": printer_id, "spool_id": spool_id,
+@@ -73,7 +194,7 @@ def add(history_id: str, printer_id: str, spool_id, grams: float, mm: float, *,
+         "location": location, "note": note,
      }
      with _lock:
 -        entries = _load()
 +        entries = _read_entries()
          if any(e.get("id") == eid for e in entries):
              return False
+         entries.append(entry)
+@@ -93,8 +214,8 @@ def unsent() -> list:
+     return [e for e in _load() if e.get("status") in UNSENT]
+ 
+ 
+-def summary() -> dict:
+-    items = unsent()
++def summary(entries: list | None = None) -> dict:
++    items = unsent() if entries is None else [e for e in entries if e["status"] in UNSENT]
+     attention = [e for e in items if e["status"] == "failed" and (e.get("attempts", 0) >= ATTENTION_AFTER
+                                                                    or e.get("next_try_at") is None)]
+     return {"unsent": len(items), "attention": len(attention)}
+@@ -118,14 +239,18 @@ def _update(eid: str, fn) -> dict | None:
+     return None
+ 
+ 
+-def mark_sending(eid: str) -> dict | None:
++def mark_sending(eid: str, now: float | None = None) -> dict | None:
+     """Claim an entry before sending it. None if it is no longer sendable
+     (already sent, discarded, or claimed by someone else)."""
+     claimed = {}
+ 
+     def f(e):
+-        if e.get("status") in ("pending", "failed"):
++        # Revalidate under the writer lock. Two workers may have selected
++        # the same row before one of them recorded a failure or a hold.
++        if (e["status"] in ("pending", "failed") and e["next_try_at"] is not None
++                and e["next_try_at"] <= (time.time() if now is None else now)):
+             e["status"] = "sending"
++            e["next_try_at"] = None
+             e["attempts"] = e.get("attempts", 0) + 1
+             claimed["ok"] = True
+     out = _update(eid, f)
+@@ -134,6 +259,8 @@ def mark_sending(eid: str) -> dict | None:
+ 
+ def mark_sent(eid: str, now: float | None = None) -> None:
+     def f(e):
++        if e["status"] != "sending":
++            raise ValueError("Delivery requires an active claim")
+         e["status"] = "sent"
+         e["sent_at"] = int(now if now is not None else time.time())
+         e["last_error"] = None
+@@ -146,6 +273,8 @@ def mark_failed(eid: str, error: str, *, retry: bool = True, min_wait_s: int = 0
+     now = now if now is not None else time.time()
+ 
+     def f(e):
++        if e["status"] != "sending":
++            raise ValueError("Delivery requires an active claim")
+         e["status"] = "failed"
+         e["last_error"] = error
+         e["next_try_at"] = int(now + max(backoff_s(e.get("attempts", 1)), min_wait_s)) if retry else None
+@@ -168,7 +297,7 @@ def discard(eid: str, reason: str) -> bool:
+     done = {}
+ 
+     def f(e):
+-        if e.get("status") in UNSENT:
++        if e.get("status") in ("pending", "failed"):
+             e["status"] = "discarded"
+             e["last_error"] = reason
+             e["next_try_at"] = None
+@@ -228,7 +357,7 @@ def process_due(use_fn, find_spool_fn, on_sent=None, now: float | None = None) -
+     Returns how many entries changed state."""
+     changed = 0
+     for e in due(now):
+-        claimed = mark_sending(e["id"])
++        claimed = mark_sending(e["id"], now)
+         if claimed is None:
+             continue
+         changed += 1
+@@ -244,18 +373,23 @@ def process_due(use_fn, find_spool_fn, on_sent=None, now: float | None = None) -
+                 mark_failed(claimed["id"], "No spool is assigned to this printer in Spoolman",
+                             min_wait_s=3600, now=now)
+                 continue
++            if outcome != "found" or type(found) is not int or found < 0:
++                mark_failed(claimed["id"], "Invalid spool lookup", retry=False, now=now)
++                continue
+             spool_id = found
++            claimed["spool_id"] = found
+             # Bind via default arg: ruff B023 — the lambda runs synchronously in
+             # _update, but binding _sid makes the capture independent of the loop.
+             _update(claimed["id"], lambda x, _sid=spool_id: x.update(spool_id=_sid))
+-        log.debug("[Ledger] sending %s: %.1f g -> spool %s (attempt %s)",
+-                  claimed["id"], claimed.get("grams") or 0, spool_id,
+-                  claimed.get("attempts"))
+-        res = use_fn(spool_id, claimed["grams"])
++        try:
++            res = use_fn(spool_id, claimed["grams"])
++        except Exception:
++            # Even a client-side exception may follow an accepted PUT.
++            res = {}
++        if not isinstance(res, dict):
++            res = {}
+         kind = res.get("outcome")
+         if kind == "ok":
+-            log.debug("[Ledger] sent %s: %.1f g -> spool %s",
+-                      claimed["id"], claimed.get("grams") or 0, spool_id)
+             mark_sent(claimed["id"], now)
+             if on_sent:
+                 try:
+@@ -264,14 +398,11 @@ def process_due(use_fn, find_spool_fn, on_sent=None, now: float | None = None) -
+                     log.warning(f"[Ledger] after-send hook failed: {type(err).__name__}")
+         elif kind == "not_found":
+             mark_failed(claimed["id"], res.get("message", "Spool not found"), min_wait_s=3600, now=now)
+-        elif kind == "uncertain":
+-            log.debug("[Ledger] uncertain for %s: %s", claimed["id"], res.get("message"))
+-            mark_failed(claimed["id"], res.get("message", "Unknown whether Spoolman received this"),
+-                        retry=False, now=now)
++        elif kind == "error":
++            mark_failed(claimed["id"], res.get("message") or "Spoolman did not accept it", now=now)
+         else:
+-            log.debug("[Ledger] failed for %s (spool %s): %s",
+-                      claimed["id"], spool_id, res.get("message"))
+-            mark_failed(claimed["id"], res.get("message", "Spoolman did not accept it"), now=now)
++            mark_failed(claimed["id"], "Unknown delivery outcome. Verify inventory before retrying.",
++                        retry=False, now=now)
+     return changed
+ 
+ 
+@@ -304,26 +435,41 @@ async def sender_loop(enabled_fn, use_fn, find_spool_fn, on_sent=None, on_change
+     loop = asyncio.get_running_loop()
+     wake = asyncio.Event()
+     set_wake(lambda: loop.call_soon_threadsafe(wake.set))
+-    recovered = await loop.run_in_executor(None, recover_interrupted)
+-    if recovered:
+-        log.info(f"[Ledger] {recovered} deduction(s) were interrupted by a restart and now wait for a decision")
+-    last_cleanup = 0.0
+-    while True:
+-        try:
+-            if time.time() - last_cleanup > 6 * 3600:
+-                last_cleanup = time.time()
+-                removed = await loop.run_in_executor(None, cleanup)
+-                if removed:
+-                    log.debug(f"[Ledger] Forgot {removed} old entr{'y' if removed == 1 else 'ies'}")
+-            if enabled_fn():
+-                changed = await loop.run_in_executor(
+-                    None, lambda: process_due(use_fn, find_spool_fn, on_sent))
+-                if changed and on_change:
+-                    on_change(summary())
+-        except Exception as e:
+-            log.warning(f"[Ledger] sender error: {type(e).__name__}: {e}")
+-        try:
+-            await asyncio.wait_for(wake.wait(), tick_s)
+-        except TimeoutError:
+-            pass
+-        wake.clear()
++    needs_recovery, unavailable = True, False
++    last_cleanup = None
++    try:
++        while True:
++            try:
++                changed = 0
++                if needs_recovery:
++                    changed = await asyncio.to_thread(recover_interrupted)
++                    needs_recovery = False
++                now = time.monotonic()
++                if last_cleanup is None or now - last_cleanup > 6 * 3600:
++                    changed += await asyncio.to_thread(cleanup)
++                    last_cleanup = now
++                if enabled_fn():
++                    changed += await asyncio.to_thread(process_due, use_fn, find_spool_fn, on_sent)
++                if (changed or unavailable) and on_change:
++                    on_change(await asyncio.to_thread(summary))
++                unavailable = False
++            except Exception as exc:
++                # A failed write after a PUT may have left an in-flight row.
++                # Re-read it after repair before attempting further delivery.
++                needs_recovery = True
++                if not unavailable:
++                    log.error("[Ledger] Sender paused. Verify storage and outstanding deductions (%s).",
++                              type(exc).__name__)
++                    unavailable = True
++                    if on_change:
++                        try:
++                            on_change({"unavailable": True})
++                        except Exception:
++                            log.warning("[Ledger] Cannot notify clients of sender failure")
++            try:
++                await asyncio.wait_for(wake.wait(), tick_s)
++            except TimeoutError:
++                pass
++            wake.clear()
++    finally:
++        set_wake(None)
 diff --git a/persistence.py b/persistence.py
-index c298a2a..ea8f4dc 100644
+index c298a2a..0b3dfb2 100644
 --- a/persistence.py
 +++ b/persistence.py
-@@ -112,4 +112,6 @@ def save_printers(printers: dict) -> None:
+@@ -90,9 +90,9 @@ def _atomic_write(path: Path, text: "str | bytes", mode: int | None = None) -> N
+             f.write(text)
+             f.flush()
+             os.fsync(f.fileno())
+-        os.replace(tmp_name, path)
+         if mode is not None:
+-            os.chmod(path, mode)
++            os.chmod(tmp_name, mode)
++        os.replace(tmp_name, path)
+         log.debug("[Persistence] %s (%d bytes)", path.name,
+                   len(text.encode() if isinstance(text, str) else text))
+     except Exception:
+@@ -111,29 +111,55 @@ def save_printers(printers: dict) -> None:
+             "name":         p.name,
              "printer_type": p.printer_type,
              "access_code":  p.access_code,
 +            "accounting_owner": getattr(p, "accounting_owner", "spooler"),
 +            **({"moonraker_port": p.moonraker_port} if p.printer_type == "moonraker" else {}),
              "auto_light":   bool(getattr(p, "auto_light", False)),
          }
-@@ -117,13 +119,19 @@ def save_printers(printers: dict) -> None:
+         for p in printers.values()
      ]
      with _PRINTERS_LOCK:
 -        _atomic_write(PRINTERS_FILE, json.dumps(data, indent=2), mode=0o600)  # contains access_code
@@ -160,25 +575,232 @@ index c298a2a..ea8f4dc 100644
 +            raise ValueError("Cannot load saved printers. Repair the configuration before startup.") from None
          return []
  
+ 
+-def load_history() -> list:
+-    if not HISTORY_FILE.exists():
+-        return []
++def _history_object(pairs):
++    record = dict(pairs)
++    if len(record) != len(pairs):
++        raise ValueError("Duplicate history field")
++    return record
++
++
++def load_history(*, strict: bool = False) -> list:
++    """Never use a fallback empty history for a write, recovery or file cleanup."""
+     try:
+-        return json.loads(HISTORY_FILE.read_text())
+-    except Exception:
++        if HISTORY_FILE.is_symlink():
++            raise ValueError("Unexpected history symlink")
++        history = json.loads(HISTORY_FILE.read_text(), object_pairs_hook=_history_object)
++        if not isinstance(history, list) or not all(isinstance(row, dict) for row in history):
++            raise ValueError("Invalid history")
++        if strict:
++            json.dumps(history, allow_nan=False)
++        return history
++    except FileNotFoundError:
++        return []
++    except (OSError, ValueError, RecursionError):
++        if strict:
++            raise ValueError("History unavailable. Recover the file before continuing.") from None
++        log.error("History unavailable. Recover the file before continuing.")
+         return []
+ 
+ 
+@@ -158,12 +184,12 @@ def save_tray_map(tray_map: dict) -> None:
+ def append_history(entry: dict) -> None:
+     dropped = []
+     with _HISTORY_LOCK:
+-        history = load_history()
++        history = load_history(strict=True)
+         history.append(entry)
+         if len(history) > HISTORY_MAX_ENTRIES:
+             dropped = history[:-HISTORY_MAX_ENTRIES]
+             history = history[-HISTORY_MAX_ENTRIES:]
+-        _atomic_write(HISTORY_FILE, json.dumps(history, indent=2))
++        _atomic_write(HISTORY_FILE, json.dumps(history, indent=2, allow_nan=False))
+     # The pictures of entries that just fell off the end go with them, so
+     # snapshots/ can't grow past what the history itself holds.
+     delete_snapshots([e.get("id") for e in dropped if e.get("snapshot")])
+@@ -173,11 +199,11 @@ def update_history_entry(entry_id: str, fields: dict) -> bool:
+     """Merge `fields` into the history entry with this id. False if it's gone
+     (e.g. trimmed in the meantime)."""
+     with _HISTORY_LOCK:
+-        history = load_history()
++        history = load_history(strict=True)
+         for e in history:
+             if e.get("id") == entry_id:
+                 e.update(fields)
+-                _atomic_write(HISTORY_FILE, json.dumps(history, indent=2))
++                _atomic_write(HISTORY_FILE, json.dumps(history, indent=2, allow_nan=False))
+                 return True
+     return False
+ 
+@@ -220,7 +246,7 @@ def cleanup_orphan_snapshots() -> int:
+     folder = snapshot_dir()
+     if not folder.is_dir():
+         return 0
+-    keep = {e.get("id") for e in load_history()}
++    keep = {e.get("id") for e in load_history(strict=True)}
+     removed = 0
+     for f in folder.iterdir():
+         if f.suffix == ".jpg" and f.stem not in keep:
+@@ -244,11 +270,11 @@ def migrate_history_ids() -> None:
+     reentrant).
+     """
+     with _HISTORY_LOCK:
+-        history = load_history()
++        history = load_history(strict=True)
+         changed = False
+         for entry in history:
+             if "id" not in entry:
+                 entry["id"] = uuid.uuid4().hex
+                 changed = True
+         if changed:
+-            _atomic_write(HISTORY_FILE, json.dumps(history, indent=2))
++            _atomic_write(HISTORY_FILE, json.dumps(history, indent=2, allow_nan=False))
 diff --git a/printaccount.py b/printaccount.py
-index 671ea46..2ded4da 100644
+index 671ea46..4c10971 100644
 --- a/printaccount.py
 +++ b/printaccount.py
-@@ -20,4 +20,5 @@ import uuid
+@@ -15,10 +15,12 @@ Pure logic plus a tiny state file; nothing here talks to a printer or Spoolman.
+ """
+ 
+ import json
++import math
+ import threading
+ import uuid
  
  import persistence
 +from printer_options import accounting_owner as validate_owner
  
  # A counter reset starts again from (near) zero: the figure falls below half of
-@@ -34,5 +35,6 @@ class PrintAccounting:
+ # what it was, and by more than NOISE_MM. A smaller drop is an estimate being
+@@ -30,10 +32,120 @@ RESET_FRACTION = 0.5
+ _lock = threading.Lock()
+ 
+ 
++# Versioned persistence. Unversioned complete records are accepted only as
++# migration inputs; a versioned record must declare its writer explicitly.
++_STATE_VERSION = 1
++_LEGACY_FIELDS = frozenset({
++    "print_id", "job_id", "owner", "current_spool", "start_spool", "filename",
++    "started_at", "carry_mm", "last_raw_mm", "snapshot_mm", "resets", "per_spool",
++})
++
++
++def _unique_pairs(pairs):
++    result = {}
++    for key, value in pairs:
++        if key in result:
++            raise ValueError("Duplicate active accounting key")
++        result[key] = value
++    return result
++
++
++def _reject_constant(_value):
++    raise ValueError("Non-finite accounting number")
++
++
++def _nonnegative(value):
++    if type(value) not in (int, float):
++        raise ValueError("Invalid accounting number")
++    try:
++        number = float(value)
++    except OverflowError:
++        raise ValueError("Invalid accounting number") from None
++    if not math.isfinite(number) or number < 0:
++        raise ValueError("Invalid accounting number")
++    return number
++
++
++def _optional_text(value):
++    if value is not None and not isinstance(value, str):
++        raise ValueError("Invalid accounting text")
++    return value
++
++
++def _spool_id(value):
++    if (value is None or (type(value) is int and value >= 0)
++            or (isinstance(value, str) and value and value == value.strip() and value != "none")):
++        return value
++    raise ValueError("Invalid spool identity")
++
++
++def _validated_record(d):
++    if not isinstance(d, dict):
++        raise ValueError("Invalid accounting record")
++    fields = set(d)
++    versioned = "schema_version" in d
++    if versioned:
++        if type(d["schema_version"]) is not int or d["schema_version"] not in (_STATE_VERSION, 2):
++            raise ValueError("Unsupported accounting schema")
++        expected = _LEGACY_FIELDS | {"accounting_owner", "schema_version"}
++        if d["schema_version"] == 2:
++            expected |= {"closing"}
++            c = d.get("closing")
++            if (not isinstance(c, dict)
++                    or set(c) != {"end_state", "duration", "density", "fallback", "discard", "track"}
++                    or c["end_state"] not in ("complete", "cancelled", "error")
++                    or type(c["track"]) is not bool or _nonnegative(c["density"]) > 100
++                    or _nonnegative(c["duration"]) > 2**31
++                    or c["discard"] not in (None, "tray", "location")
++                    or (c["discard"] and c["fallback"] is not None)):
++                raise ValueError("Invalid closing accounting record")
++            _spool_id(c["fallback"])
++        if fields != expected:
++            raise ValueError("Incomplete versioned accounting record")
++    elif fields not in (_LEGACY_FIELDS, _LEGACY_FIELDS | {"accounting_owner"}):
++        raise ValueError("Incomplete legacy accounting record")
++    if not isinstance(d["print_id"], str) or not d["print_id"].strip() or not isinstance(d["filename"], str):
++        raise ValueError("Invalid print identity")
++    for key in ("owner", "job_id"):
++        _optional_text(d[key])
++    for key in ("current_spool", "start_spool"):
++        _spool_id(d[key])
++    if d["started_at"] is not None and _nonnegative(d["started_at"]) > 253402300799:
++        raise ValueError("Invalid accounting timestamp")
++    carry, raw, snapshot = (_nonnegative(d[k]) for k in ("carry_mm", "last_raw_mm", "snapshot_mm"))
++    if not math.isfinite(carry + raw) or (snapshot > carry + raw and not math.isclose(snapshot, carry + raw)):
++        raise ValueError("Inconsistent extrusion snapshot")
++    if type(d["resets"]) is not int or d["resets"] < 0:
++        raise ValueError("Invalid reset count")
++    per = d["per_spool"]
++    if not isinstance(per, list):
++        raise ValueError("Invalid spool shares")
++    if versioned and d["schema_version"] == 2 and snapshot != carry + raw:
++        raise ValueError("Closing snapshot missing final usage")
++    shares = {}
++    seen = set()
++    for row in per:
++        if not isinstance(row, list) or len(row) != 2:
++            raise ValueError("Invalid spool share")
++        key = _spool_id(row[0])
++        identity = "none" if key is None else str(key)
++        if identity in seen:
++            raise ValueError("Duplicate spool share")
++        seen.add(identity)
++        shares[key] = _nonnegative(row[1])
++    if not math.isclose(sum(shares.values()), snapshot, rel_tol=1e-9, abs_tol=1e-6):
++        raise ValueError("Spool shares do not match snapshot")
++    validate_owner(d.get("accounting_owner", "spooler"))
++    return shares
++
++
+ class PrintAccounting:
      def __init__(self, print_id: str | None = None, current_spool=None, start_spool=None,
                   filename: str = "", started_at: float | None = None, job_id: str | None = None,
 -                 owner: str | None = None):
 +                 owner: str | None = None, accounting_owner: str = "spooler"):
 +        self._accounting_owner = validate_owner(accounting_owner)
++        self.legacy_owner = False
++        self.closing: dict | None = None
          self.print_id = print_id or uuid.uuid4().hex
          self.job_id = job_id                  # the queue job that started this print, when there is one
-@@ -50,4 +52,9 @@ class PrintAccounting:
+         self.owner = owner                    # who started it, when a queue job carried one
+@@ -49,15 +161,24 @@ class PrintAccounting:
+ 
      # ── numbers ──────────────────────────────────────────────────────────────
  
 +    @property
@@ -188,35 +810,95 @@ index 671ea46..2ded4da 100644
 +
      def total_mm(self) -> float:
          return self.carry_mm + self.last_raw_mm
-@@ -120,4 +127,5 @@ class PrintAccounting:
+ 
+     def observe(self, raw_mm) -> bool:
+         """Feed the printer's latest figure. Returns True if it was read as a
+         counter reset (so the caller can log it)."""
++        if self.closing is not None or type(raw_mm) not in (int, float):
++            return False
+         try:
+-            raw = float(raw_mm or 0)
+-        except (TypeError, ValueError):
++            raw = float(raw_mm)
++        except (TypeError, ValueError, OverflowError):
++            return False
++        if raw < 0 or not math.isfinite(self.total_mm() + raw):
+             return False
+         reset = False
+         if raw >= self.last_raw_mm:
+@@ -119,6 +240,9 @@ class PrintAccounting:
+     def to_dict(self) -> dict:
          return {
              "print_id": self.print_id, "job_id": self.job_id, "owner": self.owner,
 +            "accounting_owner": self.accounting_owner,
++            "schema_version": 2 if self.closing is not None else _STATE_VERSION,
++            **({"closing": dict(self.closing)} if self.closing is not None else {}),
              "current_spool": self.current_spool, "start_spool": self.start_spool,
              "filename": self.filename, "started_at": self.started_at, "carry_mm": self.carry_mm,
-@@ -129,5 +137,6 @@ class PrintAccounting:
+             "last_raw_mm": self.last_raw_mm, "snapshot_mm": self.snapshot_mm, "resets": self.resets,
+@@ -127,13 +251,18 @@ class PrintAccounting:
+ 
+     @classmethod
      def from_dict(cls, d: dict) -> "PrintAccounting":
++        shares = _validated_record(d)
          a = cls(d.get("print_id"), d.get("current_spool"), d.get("start_spool"),
 -                d.get("filename", ""), d.get("started_at"), d.get("job_id"), d.get("owner"))
 +                d.get("filename", ""), d.get("started_at"), d.get("job_id"), d.get("owner"),
 +                d.get("accounting_owner", "spooler"))
          a.carry_mm = float(d.get("carry_mm") or 0)
          a.last_raw_mm = float(d.get("last_raw_mm") or 0)
-@@ -147,7 +156,11 @@ def _load_all() -> dict:
+         a.snapshot_mm = float(d.get("snapshot_mm") or 0)
+         a.resets = int(d.get("resets") or 0)
+-        a.per_spool = {k: float(v) for k, v in (d.get("per_spool") or [])}
++        a.per_spool = shares
++        a.legacy_owner = "accounting_owner" not in d
++        if "closing" in d:
++            a.closing = dict(d["closing"])
+         return a
+ 
+ 
+@@ -144,32 +273,58 @@ def _file():
+ 
+ 
+ def _load_all() -> dict:
++    if _file().is_symlink():
++        raise ValueError("Unexpected active accounting symlink")
      try:
-         data = json.loads(_file().read_text())
+-        data = json.loads(_file().read_text())
 -        return data if isinstance(data, dict) else {}
 -    except Exception:
++        data = json.loads(_file().read_text(), object_pairs_hook=_unique_pairs,
++                          parse_constant=_reject_constant)
 +    except FileNotFoundError:
          return {}
-+    except ValueError:
++    except (ValueError, RecursionError):
 +        raise ValueError("Invalid active accounting file. Restore a verified backup before continuing.") from None
-+    if not isinstance(data, dict):
-+        raise ValueError("Invalid active accounting file. Restore a verified backup before continuing.")
++    _validate_store(data)
 +    return data
++
++
++def _validate_store(data: dict) -> None:
++    try:
++        if not isinstance(data, dict):
++            raise ValueError
++        seen = set()
++        for key, record in data.items():
++            _validated_record(record)
++            if not isinstance(key, str) or not key.strip() or record["print_id"] in seen:
++                raise ValueError
++            seen.add(record["print_id"])
++    except (TypeError, ValueError, OverflowError):
++        raise ValueError("Invalid active accounting record. Restore a verified backup before continuing.") from None
  
  
-@@ -160,11 +173,16 @@ def save_active(printer_id: str, acct: PrintAccounting) -> None:
+ def save_active(printer_id: str, acct: PrintAccounting) -> None:
+     with _lock:
+         data = _load_all()
+         data[printer_id] = acct.to_dict()
+-        persistence._atomic_write(_file(), json.dumps(data))
++        _validate_store(data)
++        persistence._atomic_write(_file(), json.dumps(data, allow_nan=False))
+ 
  
  def load_active(printer_id: str) -> PrintAccounting | None:
 -    d = _load_all().get(printer_id)
@@ -238,6 +920,12 @@ index 671ea46..2ded4da 100644
 +        raise ValueError("Invalid active accounting record. Restore a verified backup before continuing.") from None
  
  
+ def clear_active(printer_id: str) -> None:
+     with _lock:
+         data = _load_all()
+         if data.pop(printer_id, None) is not None:
+-            persistence._atomic_write(_file(), json.dumps(data))
++            persistence._atomic_write(_file(), json.dumps(data, allow_nan=False))
 diff --git a/printer_options.py b/printer_options.py
 new file mode 100755
 index 0000000..d37d914
@@ -299,16 +987,19 @@ index 0000000..d37d914
 +    """Different protocols and separate proxy ports may share a host."""
 +    return printer.printer_type, printer.ip.lower(), getattr(printer, "moonraker_port", None)
 diff --git a/printers/base.py b/printers/base.py
-index a8f0b4c..f3bbd09 100644
+index a8f0b4c..ea0c9cc 100644
 --- a/printers/base.py
 +++ b/printers/base.py
-@@ -337,4 +337,5 @@ class PrinterConnection:
+@@ -336,6 +336,7 @@ class PrinterConnection:
+         self.mainboard_id = mainboard_id
          self.printer_type = printer_type
          self.access_code  = access_code
 +        self.accounting_owner = "spooler"
          # The class set is the default; a connection may narrow or extend it
          # after it knows the firmware, so capabilities are per connection.
-@@ -364,9 +365,12 @@ class PrinterConnection:
+         self.capabilities = frozenset(self.capabilities)
+@@ -363,11 +364,14 @@ class PrinterConnection:
+         # Set by power.py when it switches the plug off on purpose: the
          # delayed offline notice is suppressed until this moment.
          self._expected_offline_until: float = 0.0
 -        self._last_print_status = None
@@ -322,7 +1013,9 @@ index a8f0b4c..f3bbd09 100644
 +        self._pending_ledger: tuple[PrintAccounting, list, int] | None = None
          # (filename, monotonic_at, metadata) — one small cache read per new
          # filename / minute, never one per browser broadcast; the planned
-@@ -508,4 +512,7 @@ class PrinterConnection:
+         # grams and the slicer pauses both come out of it.
+@@ -507,6 +511,9 @@ class PrinterConnection:
+             "ip":              self.ip,
              "name":            self.name,
              "printer_type":    self.printer_type,
 +            "accounting_owner": self.accounting_owner,
@@ -330,59 +1023,152 @@ index a8f0b4c..f3bbd09 100644
 +            "moonraker_port": getattr(self, "moonraker_port", None),
              "has_access_code": bool(self.access_code),
              "mainboard_id":    self.mainboard_id,
-@@ -655,4 +662,5 @@ class PrinterConnection:
+             "connected":       self.connected,
+@@ -613,7 +620,7 @@ class PrinterConnection:
+     def save_accounting_now(self) -> None:
+         """Called when Spooler shuts down: write the running print's filament
+         figures to disk now, so a restart carries on from here."""
+-        if self._acct is not None:
++        if self._acct is not None and self._acct.closing is None:
+             self._observe_extrusion()
+             self._save_accounting(force=True)
+ 
+@@ -654,6 +661,7 @@ class PrinterConnection:
+         """Record why the connection is down. Only the code goes into the state;
          the exception's message stays out of it (it can name the address). The
          outage start is kept for the whole outage, so retries do not move it."""
 +        self._accounting_status_fresh = False
          reason = reason if reason in OFFLINE_REASONS else "error"
          if self.offline_since is None:
-@@ -662,4 +670,5 @@ class PrinterConnection:
+             self.offline_since = time.time()
+@@ -661,6 +669,7 @@ class PrinterConnection:
+ 
      def _mark_online(self) -> None:
          """A connection succeeded: the previous outage's reason no longer applies."""
 +        self._accounting_status_fresh = False
          self.offline_reason = None
          self.offline_since = None
-@@ -723,4 +732,13 @@ class PrinterConnection:
+ 
+@@ -680,7 +689,7 @@ class PrinterConnection:
+         belongs to the outgoing spool; the rest goes to the new one. Between
+         prints this does nothing (the next print reads the active tray when it
+         starts)."""
+-        if self._acct is None:
++        if self._acct is None or self._acct.closing is not None:
+             return
+         if new_spool_id is None and self._acct.current_spool is not None:
+             # The printer stopped reporting an active slot (a CC2 reports -1
+@@ -704,7 +713,8 @@ class PrinterConnection:
+         rest goes to the new one. A link with nothing known adopts the spool
+         for the whole print either way. Without a mode (an API or MQTT caller
+         that was not asked) the link is saved and the accounting is left alone."""
+-        if self._acct is None or spool_id is None or mode not in ("correct", "swap"):
++        if (self._acct is None or self._acct.closing is not None
++                or spool_id is None or mode not in ("correct", "swap")):
+             return
+         active = (self.status.get("canvas_info") or {}).get("active_tray_id", -1)
+         try:
+@@ -722,6 +732,16 @@ class PrinterConnection:
+ 
      # ── Per-print filament accounting (T22) ────────────────────────────────────
  
 +    def can_change_accounting_owner(self, *, ignore_lock: bool = False) -> bool:
 +        """Only hand over an observed idle machine with no job in flight."""
++        status = self._decoded_printinfo().get("Status")
 +        return (self.connected and self._machine_idle() and self._accounting_status_fresh
 +                and (ignore_lock or not self._transition_lock.locked())
 +                and self._pending_ledger is None
 +                and self._last_print_status in _END_STATUSES
-+                and self._decoded_printinfo().get("Status") in _END_STATUSES
++                and type(status) is int and status in _END_STATUSES
 +                and self._acct is None and self._pending_job_id is None and self._pending_owner is None)
 +
      def _tray_spool(self):
          """The Spoolman spool linked to the active Canvas/AMS slot, or None."""
-@@ -917,9 +935,8 @@ class PrinterConnection:
+         active = (self.status.get("canvas_info") or {}).get("active_tray_id", -1)
+@@ -733,8 +753,8 @@ class PrinterConnection:
+     def _observe_extrusion(self) -> None:
+         if self._acct is None:
+             return
+-        total = self._decoded_printinfo().get("TotalExtrusion", 0) or 0
+-        if self._acct.observe(total):
++        total = self._decoded_printinfo().get("TotalExtrusion")
++        if self._acct.observe(total) and total is not None:
+             log.info(f"[Printer {self.name}] Extrusion counter went back (to {float(total):.0f} mm); "
+                   f"adding the earlier {self._acct.carry_mm:.0f} mm to this print's total")
+         self._save_accounting()
+@@ -871,16 +891,20 @@ class PrinterConnection:
+ 
+     def _save_accounting(self, force: bool = False) -> None:
+         a = self._acct
+-        if a is None:
++        if a is None or a.closing is not None:
+             return
+         now = time.monotonic()
+         if not force and now - self._acct_saved_at < 20 and abs(a.total_mm() - self._acct_saved_mm) < 50:
+             return
+-        self._acct_saved_at, self._acct_saved_mm = now, a.total_mm()
+         try:
+             save_active(self.id, a)
+-        except OSError as e:
+-            log.warning(f"[Printer {self.name}] Could not save print accounting: {e}")
++        except OSError as exc:
++            # Retry promptly. Never include a path in the diagnostic.
++            self._acct_saved_at = float("-inf")
++            log.warning("Could not save print accounting: %s",
++                        exc.strerror or "No space left or write access unavailable")
++            return
++        self._acct_saved_at, self._acct_saved_mm = now, a.total_mm()
+ 
+     async def _capture_start_spool(self, acct: PrintAccounting) -> None:
+         """Remember which spool Spoolman has at this printer when the print starts,
+@@ -888,7 +912,7 @@ class PrinterConnection:
+         loop = asyncio.get_running_loop()
+         await loop.run_in_executor(None, get_spool_density, self.id)
+         info = last_spool_info(self.id)
+-        if info.get("status") == "found" and self._acct is acct:
++        if info.get("status") == "found" and self._acct is acct and acct.closing is None:
+             acct.start_spool = info.get("spool_id")
+             self._save_accounting(force=True)
+ 
+@@ -916,11 +940,15 @@ class PrinterConnection:
+         `end_state` is what the printer shows now for that print ("complete",
          "error" or "cancelled"); `print_time` is only passed when the printer
          still reports that print's own figure."""
 -        per = saved.finish()
          filament_mm = saved.total_mm()
          loop = asyncio.get_running_loop()
-         density = await loop.run_in_executor(None, get_spool_density, self.id)
+-        density = await loop.run_in_executor(None, get_spool_density, self.id)
 -        entry: dict | None = None
-+        rows, used = self._spool_usage(saved, density)
++        if saved.closing:
++            density = saved.closing["density"]
++            print_time = saved.closing["duration"]
++            end_state = saved.closing["end_state"]
++        else:
++            density = await loop.run_in_executor(None, get_spool_density, self.id)
++        rows, used = self._spool_usage(saved, density, end_state, print_time)
          if saved.filename or filament_mm > 0:
              filament_g = filament_mm_to_grams(filament_mm, density)
-@@ -945,4 +962,6 @@ class PrinterConnection:
+             reason = self.state_reason
+@@ -944,6 +972,8 @@ class PrinterConnection:
+                 "error_message": reason["message"] if reason and reason["kind"] == "error" and reason.get("message") else None,
                  "initiated_by": reason["initiated_by"] if reason else None,
                  "owner":        saved.owner,
 +                "accounting_owner": saved.accounting_owner,
 +                "spools":       used,
                  "queue_job_id": saved.job_id,
                  "pauses":       [],
-@@ -960,5 +979,6 @@ class PrinterConnection:
+                 # These figures are the last ones Spooler saw, not a final
+@@ -959,65 +989,79 @@ class PrinterConnection:
+                 entry["vendor"] = info["vendor"]
              # A crash between the append and clear_active() leaves this entry in
              # place; the retry must not append the same print twice.
 -            if not any(e.get("id") == saved.print_id for e in load_history()):
-+            history = await asyncio.to_thread(load_history)
++            history = await asyncio.to_thread(load_history, strict=True)
 +            if not any(e.get("id") == saved.print_id for e in history):
                  # The queue labels it from its own job id, like any other entry.
                  await state.publish_now("print_logging", printer_id=self.id, data={"entry": entry})
-@@ -967,24 +987,18 @@ class PrinterConnection:
+                 await loop.run_in_executor(None, append_history, entry)
+                 state.publish("print_record_changed", printer_id=self.id,
                                data={"print_id": entry["id"]})
                  await state.broadcast_to_browsers({"type": "history_entry", "entry": entry})
 -            if print_time > 0:
@@ -401,8 +1187,8 @@ index a8f0b4c..f3bbd09 100644
 +        await self._record_deductions(saved, rows, note="The print ended while Spooler was not running; "
 +                                                       "this is the amount seen before it stopped.")
          clear_active(self.id)
-         log.info(f"[Printer {self.name}] A print ended while Spooler was stopped; recorded its last known filament use")
- 
+-        log.info(f"[Printer {self.name}] A print ended while Spooler was stopped; recorded its last known filament use")
+-
 -    async def _record_deductions(self, acct: PrintAccounting, per: dict, density: float,
 -                                 note: str | None = None) -> list:
 -        """Write what a print used into the ledger (pending), never sending
@@ -410,40 +1196,89 @@ index a8f0b4c..f3bbd09 100644
 -        if not is_enabled("spoolman"):
 -            return []
 -        loop = asyncio.get_running_loop()
-+    def _spool_usage(self, acct: PrintAccounting, density: float) -> tuple[list, list]:
-+        """Keep known spool usage with the first history write, even if an
-+        external service handles billing. Usage is not a delivery receipt."""
+-        info = last_spool_info(self.id)
+-        status = info.get("status")
+-        tray_printer = self._has_trays()
++        log.info("[Accounting] Recovered the last recorded usage of an interrupted print")
++
++    def _spool_usage(self, acct: PrintAccounting, density: float, end_state: str,
++                     duration: float) -> tuple[list, list]:
++        """Persist the exact debit decision before history, including an
++        unknown spool. Replaying a :none debit as a newly linked spool would
++        give it a different ledger key and charge the same print twice."""
 +        per = acct.finish()
-+        if acct.accounting_owner == "spooler" and not is_enabled("spoolman"):
++        if acct.closing is None:
++            info = last_spool_info(self.id)
++            fallback = info.get("spool_id") if info.get("status") == "found" else acct.start_spool
++            discard = None
++            if self._has_trays():
++                fallback, discard = None, "tray"
++            elif fallback is None and info.get("status") == "none":
++                discard = "location"
++            acct.closing = {
++                "end_state": end_state, "duration": duration, "density": density,
++                "fallback": fallback, "discard": discard, "track": is_enabled("spoolman"),
++            }
++        save_active(self.id, acct)
++        closing = acct.closing
++        if acct.accounting_owner == "spooler" and not closing["track"]:
 +            return [], []
-         info = last_spool_info(self.id)
-         status = info.get("status")
-@@ -1007,4 +1021,11 @@ class PrinterConnection:
-             if spool_id is not None and st == "pending":
++        # A slot and a location can resolve to the same spool.
++        by_spool: dict = {}
++        for key, amount in per.items():
++            spool = key if key is not None else closing["fallback"]
++            by_spool[spool] = by_spool.get(spool, 0.0) + amount
+         used = []
+         rows = []
+-        for key, mm in per.items():
+-            grams = filament_mm_to_grams(mm, density)
++        for spool_id, mm in by_spool.items():
++            grams = filament_mm_to_grams(mm, closing["density"])
+             if grams <= 0:
+                 continue
+-            spool_id, st, reason = key, "pending", None
+-            if key is None:
+-                if tray_printer:
+-                    st, reason = "discarded", "No spool is linked to the slot that was feeding"
+-                else:
+-                    spool_id = info.get("spool_id") if status == "found" else acct.start_spool
+-                    if spool_id is None and status == "none":
+-                        st, reason = "discarded", "No spool is assigned to this printer in Spoolman"
++            st, reason = "pending", None
++            if spool_id is None and closing["discard"]:
++                st = "discarded"
++                reason = ("No spool is linked to the slot that was feeding" if closing["discard"] == "tray"
++                          else "No spool is assigned to this printer in Spoolman")
+             rows.append((spool_id, grams, mm, st, reason))
+-            if spool_id is not None and st == "pending":
++            if spool_id is not None:
                  used.append({"id": spool_id, "g": grams})
 +        return rows, used
 +
 +    async def _record_deductions(self, acct: PrintAccounting, rows: list,
 +                                 note: str | None = None) -> None:
 +        """Gate new entries only. Retrying previous jobs remains the sender's job."""
-+        if acct.accounting_owner != "spooler" or not rows or not is_enabled("spoolman"):
++        if acct.accounting_owner != "spooler" or not rows:
 +            return
  
          def write():
-@@ -1012,5 +1033,5 @@ class PrinterConnection:
+             for spool_id, grams, mm, st, reason in rows:
                  ledger.add(acct.print_id, self.id, spool_id, grams, mm, status=st, reason=reason,
                             location=self.name, note=note)
 -        await loop.run_in_executor(None, write)
 +        await asyncio.to_thread(write)
          if any(r[3] == "pending" for r in rows):
              ledger.kick()
-@@ -1018,5 +1039,4 @@ class PrinterConnection:
-             log.info(f"[Ledger] {self.name}: {mm:.0f} mm / {grams} g -> "
-                   f"{('spool ' + str(spool_id)) if spool_id is not None else 'unknown spool'} ({st})")
+-        for spool_id, grams, mm, st, _reason in rows:
+-            log.info(f"[Ledger] {self.name}: {mm:.0f} mm / {grams} g -> "
+-                  f"{('spool ' + str(spool_id)) if spool_id is not None else 'unknown spool'} ({st})")
 -        return used
++        log.info("[Ledger] Recorded %d deduction rows", len(rows))
  
      async def request_file_list(self) -> bool:
-@@ -1364,6 +1384,5 @@ class PrinterConnection:
+         from printers.protocol import CMD_LIST_FILES
+@@ -1363,8 +1407,7 @@ class PrinterConnection:
+     @property
      def firmware_version(self) -> str | None:
          """The printer's firmware/software version as it reports it, if it does."""
 -        v = (self.attrs or {}).get("FirmwareVersion")
@@ -451,7 +1286,9 @@ index a8f0b4c..f3bbd09 100644
 +        return firmware.reported_version((self.attrs or {}).get("FirmwareVersion"))
  
      def _note_firmware(self) -> None:
-@@ -1511,6 +1530,32 @@ class PrinterConnection:
+         """Log (and optionally notify about) the first time a firmware version
+@@ -1510,8 +1553,34 @@ class PrinterConnection:
+                       data={"reason": self.standalone_fault, "priority": "high"})
  
      async def _check_print_transition(self) -> None:
 +        # A poll and a pushed status can both observe completion while the
@@ -484,60 +1321,118 @@ index a8f0b4c..f3bbd09 100644
 +            return
          # A CC1 starting a print with auto-leveling reports "no print" (0) for a
          # moment between leveling and homing, while its machine mode (CurrentStatus)
-@@ -1541,5 +1586,5 @@ class PrinterConnection:
+         # is still busy. That is not the end of the print (it once logged a
+@@ -1540,18 +1609,33 @@ class PrinterConnection:
+         extras_started = False
          first_status = self._last_print_status is None
          now_active = cur_status in ACTIVE_STATUSES or cur_status in PAUSED_STATUSES
 -        saved = load_active(self.id) if first_status else None
 +        saved = await asyncio.to_thread(load_active, self.id) if first_status else None
  
          if now_active:
-@@ -1566,4 +1611,5 @@ class PrinterConnection:
+             self._max_total_layer   = max(self._max_total_layer, pi.get("TotalLayer", 0) or 0)
+             self._max_current_layer = max(self._max_current_layer, pi.get("CurrentLayer", 0) or 0)
+ 
++        if saved and saved.legacy_owner and self.accounting_owner != "spooler":
++            raise ValueError("Reconcile legacy active accounting before enabling an external writer")
++        if saved and saved.closing is None:
++            # A pre-snapshot writer may have partially finalized this job.
++            # History alone cannot prove which inventory effects took place.
++            previous = await asyncio.to_thread(load_history, strict=True)
++            existing = await asyncio.to_thread(ledger.all_entries)
++            if (any(row.get("id") == saved.print_id for row in previous)
++                    or any(row["history_id"] == saved.print_id for row in existing)):
++                raise ValueError("Reconcile incomplete legacy print before resuming accounting")
++        if saved and now_active and (saved.closing or self._pending_job_id or self._pending_owner):
++            # A queued start or a completed snapshot is never a resume, even
++            # when the same filename is printed again.
++            await self._flush_orphaned_accounting(saved, "cancelled")
++            saved = None
+         if first_status and not now_active and saved is not None:
+             # Spooler was off while a print ended: don't lose what it used. If the
+             # printer still shows that print's final figure, use it rather than
+             # the last one we had time to save.
+             if cur_status == 9 and pi.get("Filename") == saved.filename:
+-                saved.observe(pi.get("TotalExtrusion", 0) or 0)
++                saved.observe(pi.get("TotalExtrusion"))
+             end_state = "complete" if cur_status == 9 else ("error" if cur_status == 14 else "cancelled")
+             print_time = (pi.get("PrintTime", 0) or 0) if pi.get("Filename") == saved.filename else 0
+             await self._flush_orphaned_accounting(saved, end_state, print_time)
+@@ -1565,9 +1649,9 @@ class PrinterConnection:
+             if saved is not None and (not saved.filename or not pi.get("Filename")
                                        or saved.filename == pi.get("Filename")):
                  self._acct = saved
 +                self._current_print_owner = saved.owner
                  self._print_start_time = saved.started_at
-                 log.info(f"[Printer {self.name}] Resumed filament accounting for the running print "
-@@ -1576,5 +1622,5 @@ class PrinterConnection:
+-                log.info(f"[Printer {self.name}] Resumed filament accounting for the running print "
+-                      f"({saved.total_mm():.0f} mm so far)")
++                log.info("[Accounting] Resumed accounting for a running print")
+             else:
+                 if saved is not None:
+                     # The saved print is a different one: it ended while Spooler was stopped.
+@@ -1575,7 +1659,7 @@ class PrinterConnection:
+                     # recorded as cancelled — the bucket history uses for "did not complete".
                      await self._flush_orphaned_accounting(saved, "cancelled")
                  self._acct = PrintAccounting(current_spool=self._tray_spool(), filename=pi.get("Filename", ""),
 -                                             started_at=None)
 +                                             started_at=None, accounting_owner=self.accounting_owner)
                  self._print_start_time = None
                  self._save_accounting(force=True)
-@@ -1601,5 +1647,5 @@ class PrinterConnection:
+             event = None      # not a new print: no "started" notice, light or history reset
+@@ -1600,7 +1684,7 @@ class PrinterConnection:
+             # carry the same identity the history entry will use.
              acct = PrintAccounting(current_spool=self._tray_spool(), filename=pi.get("Filename", ""),
                                     started_at=self._print_start_time, job_id=job_id,
 -                                   owner=self._current_print_owner)
 +                                   owner=self._current_print_owner, accounting_owner=self.accounting_owner)
              self._acct = acct
              state.publish("print_started", printer_id=self.id, printer=self.to_dict(),
-@@ -1632,5 +1678,5 @@ class PrinterConnection:
+                           data={"filename": pi.get("Filename") or "",
+@@ -1631,11 +1715,11 @@ class PrinterConnection:
+             reason = self.state_reason  # kept as-is on the live printer; only copied into history
              # The accounting knows the true total even if the printer's counter
              # was reset during the print; the history should agree with it.
 -            acct = self._acct or PrintAccounting(current_spool=self._tray_spool())
 +            acct = self._acct or PrintAccounting(current_spool=self._tray_spool(), accounting_owner=self.accounting_owner)
              # CC2's closing figure for a stopped print can be the estimate for the
              # whole file (129.8 g was booked for a print stopped after two minutes).
-@@ -1658,4 +1704,5 @@ class PrinterConnection:
+             if completed or not self.estimated_filament:
+-                acct.observe(filament_mm)
++                acct.observe(pi.get("TotalExtrusion"))
+             filament_mm = acct.total_mm()
+             # A printer that reports no extrusion counter at all (the CC1 since
+             # its autumn-2026 firmware: PrintInfo has no TotalExtrusion) would
+@@ -1658,6 +1742,7 @@ class PrinterConnection:
                  self.filament_density = density
                  filament_g = filament_mm_to_grams(filament_mm, density)
-+                rows, used = self._spool_usage(acct, density)
                  end_state = "complete" if completed else ("error" if cur_status == 14 else "cancelled")
++                rows, used = self._spool_usage(acct, density, end_state, print_time)
                  # The accounting's id doubles as the history id, so a ledger entry
-@@ -1677,4 +1724,6 @@ class PrinterConnection:
+                 # ("<history id>:<spool>") points straight at its print.
+                 entry = {
+@@ -1676,6 +1761,8 @@ class PrinterConnection:
+                     "error_message": reason["message"] if reason and reason["kind"] == "error" and reason["message"] else None,
                      "initiated_by":  reason["initiated_by"] if reason else None,
                      "owner":         self._current_print_owner,
 +                    "accounting_owner": acct.accounting_owner,
 +                    "spools":        used,
                      "queue_job_id":  acct.job_id,
                      "pauses":        list(self._current_print_pauses),
-@@ -1697,4 +1746,5 @@ class PrinterConnection:
+                     "started_at":    (time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(self._print_start_time))
+@@ -1696,32 +1783,22 @@ class PrinterConnection:
+                 await loop.run_in_executor(None, append_history, entry)
                  # The record is readable now; announce it after the write, not
                  # at print_ended (where it is still the running one).
 +                self._pending_ledger = (acct, rows, cur_status)
                  state.publish("print_record_changed", printer_id=self.id,
                                data={"print_id": entry["id"]})
-@@ -1707,18 +1757,7 @@ class PrinterConnection:
+                 service.add_print_time(self.id, print_time)
+                 self._announce_service_due()
+                 label = {"complete": "Completed", "error": "Error"}.get(end_state, "Cancelled")
+-                log.info(f"[History] {label}: {filename} – {filament_mm:.0f}mm / {filament_g}g"
+-                      f" (density {density} g/cm³)")
++                log.info("[History] %s", label)
+                 await state.broadcast_to_browsers({"type": "history_entry", "entry": entry})
                  extras_started = True
                  asyncio.create_task(self._finish_print_extras(entry["id"]))
 -                if filament_mm > 0 or self._acct is not None:
@@ -558,7 +1453,7 @@ index a8f0b4c..f3bbd09 100644
 +            await self._finish_saved_print()
  
          if event == "end" and not extras_started:
-@@ -1726,2 +1765,3 @@ class PrinterConnection:
+             asyncio.create_task(self._finish_print_extras(None))   # no history entry, still switch the light off
  
          self._last_print_status = cur_status
 +        self._accounting_status_fresh = True
@@ -566,14 +1461,17 @@ diff --git a/printers/cc2.py b/printers/cc2.py
 index 8af4820..ad85467 100644
 --- a/printers/cc2.py
 +++ b/printers/cc2.py
-@@ -516,5 +516,5 @@ class CC2Connection(PrinterConnection):
+@@ -515,7 +515,7 @@ class CC2Connection(PrinterConnection):
+                 # printer's unsolicited api_status push handled below — it still
                  # carries fresh print_status, so transitions must be checked
                  # here too or a print start/end seen only via polling is missed.
 -                await self._check_print_transition()
 +                await self._check_cc2_transition(updates)
                  await self._broadcast_state()
              return
-@@ -550,7 +550,19 @@ class CC2Connection(PrinterConnection):
+ 
+@@ -549,9 +549,21 @@ class CC2Connection(PrinterConnection):
+ 
          deep_merge(self._cc2_state, result)
          self._apply_cc2_status()
 -        await self._check_print_transition()
@@ -594,24 +1492,30 @@ index 8af4820..ad85467 100644
 +
      async def request_file_list(self) -> bool:
          if not self._mqtt_registered:
+             msg = ("Printer MQTT not ready yet — wait a moment and try again."
 diff --git a/printers/moonraker.py b/printers/moonraker.py
-index 2e48e43..0550f6d 100644
+index 2e48e43..d634a1d 100644
 --- a/printers/moonraker.py
 +++ b/printers/moonraker.py
-@@ -17,4 +17,5 @@ import urllib.request
+@@ -16,6 +16,7 @@ import urllib.request
+ 
  import state
  from printers.base import PrinterConnection, classify_offline_reason
 +from printer_options import DEFAULT_PORT, moonraker_url
  from uploads import UploadError, forward_timeout, post_multipart_file
  from printers.protocol import CMD_PAUSE, CMD_RESUME, CMD_STOP
-@@ -65,5 +66,5 @@ class MoonrakerConnection(PrinterConnection):
+ 
+@@ -64,7 +65,7 @@ class MoonrakerConnection(PrinterConnection):
+                  mainboard_id: str = "", access_code: str = "") -> None:
          super().__init__(printer_id, ip, name, mainboard_id,
                           printer_type="moonraker", access_code=access_code)
 -        self._base = f"http://{self.ip}:7125"
 +        self.moonraker_port = DEFAULT_PORT
          self._expected_filament_mm = 0.0
          self._expected_print_time_s = 0
-@@ -74,4 +75,8 @@ class MoonrakerConnection(PrinterConnection):
+         self._last_filename = ""
+@@ -73,12 +74,16 @@ class MoonrakerConnection(PrinterConnection):
+ 
      # ── HTTP helpers ──────────────────────────────────────────────────────────
  
 +    @property
@@ -620,21 +1524,37 @@ index 2e48e43..0550f6d 100644
 +
      def _request(self, method: str, path: str, body: dict | None = None):
          url = f"{self._base}{path}"
-@@ -79,5 +84,5 @@ class MoonrakerConnection(PrinterConnection):
+         data = json.dumps(body).encode() if body is not None else None
          req = urllib.request.Request(url, data=data, method=method)
          if self.access_code:
 -            req.add_header("X-Api-Key", self.access_code)
 +            req.add_unredirected_header("X-Api-Key", self.access_code)
          if data:
              req.add_header("Content-Type", "application/json")
-@@ -98,5 +103,5 @@ class MoonrakerConnection(PrinterConnection):
+         try:
+@@ -97,7 +102,7 @@ class MoonrakerConnection(PrinterConnection):
+     # ── Connection loop ───────────────────────────────────────────────────────
  
      async def connect(self) -> None:
 -        log.info(f"[Printer {self.name}] Connecting to Moonraker at {self._base} …")
 +        log.info("Connecting to Moonraker")
          fail_streak = 0
          while True:
-@@ -299,15 +304,16 @@ class MoonrakerConnection(PrinterConnection):
+             try:
+@@ -134,9 +139,8 @@ class MoonrakerConnection(PrinterConnection):
+         try:
+             info = await self._req("GET", "/printer/info")
+             version = ((info or {}).get("result") or {}).get("software_version")
+-            if version:
+-                self.attrs = {**(self.attrs or {}), "FirmwareVersion": str(version)}
+-                self._note_firmware()
++            self.attrs = {**(self.attrs or {}), "FirmwareVersion": version if isinstance(version, str) else None}
++            self._note_firmware()
+         except Exception as e:
+             log.warning(f"[Printer {self.name}] Could not read the Klipper version: {type(e).__name__}")
+ 
+@@ -298,17 +302,18 @@ class MoonrakerConnection(PrinterConnection):
+             fields["print"] = "true"
          headers = {"X-Api-Key": self.access_code} if self.access_code else {}
  
 +        host, port = self.ip, self.moonraker_port
@@ -655,33 +1575,67 @@ index 2e48e43..0550f6d 100644
 +            raise UploadError(f"Moonraker rejected the upload (HTTP {status})")
          return True
  
+     async def start_print_file(self, filename: str, print_opts: dict | None = None) -> bool:
+diff --git a/printers/prusa.py b/printers/prusa.py
+index 8cfd28a..c5628d8 100644
+--- a/printers/prusa.py
++++ b/printers/prusa.py
+@@ -107,9 +107,8 @@ class PrusaConnection(PrinterConnection):
+         try:
+             info = await self._req("GET", "/api/v1/info")
+             version = (info or {}).get("firmware")
+-            if version:
+-                self.attrs = {**(self.attrs or {}), "FirmwareVersion": str(version)}
+-                self._note_firmware()
++            self.attrs = {**(self.attrs or {}), "FirmwareVersion": version if isinstance(version, str) else None}
++            self._note_firmware()
+         except Exception as e:
+             log.warning(f"[Printer {self.name}] Could not read the firmware version: {type(e).__name__}")
+ 
 diff --git a/prints.py b/prints.py
 index 9089335..cd858fb 100644
 --- a/prints.py
 +++ b/prints.py
-@@ -72,4 +72,5 @@ def _running(printer) -> dict | None:
+@@ -71,6 +71,7 @@ def _running(printer) -> dict | None:
+         "printer_name": printer.name,
          "filename": d.get("filename") or "",
          "owner": ctx["owner"],
 +        "accounting_owner": d.get("active_accounting_owner"),
          "state": d.get("state"),
          "end_state": None,
-@@ -102,4 +103,5 @@ def _finished(entry: dict) -> dict:
+         "started_at": _iso(ctx["started_at"]),
+@@ -101,6 +102,7 @@ def _finished(entry: dict) -> dict:
+         "printer_name": entry.get("printer_name"),
          "filename": entry.get("filename") or "",
          "owner": entry.get("owner"),
 +        "accounting_owner": entry.get("accounting_owner"),
          "state": "finished",
          "end_state": entry.get("end_state"),
+         "started_at": entry.get("started_at"),
 diff --git a/server.py b/server.py
-index 4fbef79..d3633a0 100644
+index 4fbef79..565fb6f 100644
 --- a/server.py
 +++ b/server.py
-@@ -75,4 +75,5 @@ from http_handler import run_http, run_https, set_ws_adopter
+@@ -74,6 +74,7 @@ from backup import check_startup_backup, daily_backup_loop
+ from http_handler import run_http, run_https, set_ws_adopter
  from persistence import DATA_DIR, cleanup_orphan_snapshots, load_printers, load_tray_map, migrate_history_ids
  from printers import PRINTER_TYPES, make_printer
 +from printer_options import configure, endpoint
  from push import init_vapid
  from ws_handler import browser_handler
-@@ -150,4 +151,27 @@ async def _service_daily() -> None:
+ 
+@@ -132,7 +133,8 @@ async def _ledger_sender() -> None:
+ 
+     def on_change(summary):
+         asyncio.run_coroutine_threadsafe(
+-            state.broadcast_to_browsers({"type": "ledger_update", **summary}), loop)
++            state.broadcast_to_browsers({"type": "ledger_update",
++                                         "unavailable": bool(summary.get("unavailable"))}), loop)
+ 
+     import config
+     config.on_change("spoolman.", lambda key, value: ledger.kick())     # new URL/credentials: try again now
+@@ -149,6 +151,29 @@ async def _service_daily() -> None:
+         await asyncio.sleep(6 * 3600)
  
  
 +def saved_printers() -> dict:
@@ -709,7 +1663,9 @@ index 4fbef79..d3633a0 100644
 +
  async def main() -> None:
      diagnostics.install_log_capture()
-@@ -177,19 +201,6 @@ async def main() -> None:
+     logs.setup()
+@@ -176,21 +201,8 @@ async def main() -> None:
+         log.info(f"[Snapshots] Removed {removed} orphaned picture file(s)")
      uploads.remove_stale_uploads()
  
 -    # Load saved printers
@@ -731,22 +1687,71 @@ index 4fbef79..d3633a0 100644
 +    for pc in state.printers.values():
          pc._task = asyncio.create_task(pc.start())
      if state.printers:
+         log.info(f"[Config] Loaded {len(state.printers)} saved printer(s)")
+diff --git a/spoolman.py b/spoolman.py
+index 8c03278..be7d343 100644
+--- a/spoolman.py
++++ b/spoolman.py
+@@ -4,7 +4,6 @@ Spoolman integration: filament database and spool deduction.
+ 
+ import asyncio
+ import base64
+-import http.client
+ import json
+ import logging
+ import threading
+@@ -509,7 +508,7 @@ def spoolman_use(spool_id: int, grams: float) -> dict:
+     ledger entry (see ledger.py). Blocking; run it in an executor.
+ 
+     Returns {"outcome": "ok", "result": <spool json>} | {"outcome": "not_found",
+-    "message": ...} (404: the spool is gone) | {"outcome": "error", "message": ...}.
++    "message": ...} (404: the spool is gone) | {"outcome": "error", "message": ...} or an uncertain result requiring review.
+     """
+     try:
+         body = json.dumps({"use_weight": round(float(grams), 1)}).encode()
+@@ -518,15 +517,13 @@ def spoolman_use(spool_id: int, grams: float) -> dict:
+             return {"outcome": "ok", "result": json.loads(resp.read())}
+     except urllib.error.HTTPError as e:
+         if e.code == 404:
+-            return {"outcome": "not_found", "message": f"Spoolman has no spool with id {spool_id} (was it deleted?)"}
+-        return {"outcome": "error", "message": f"Spoolman answered HTTP {e.code}"}
++            return {"outcome": "not_found", "message": "Spoolman has no such spool"}
++        return {"outcome": "uncertain", "message": "Verify delivery before retrying"}
+     except urllib.error.URLError as e:
+-        # Never connected (refused, no route, DNS): nothing was sent, safe to retry.
+-        return {"outcome": "error", "message": f"Could not reach Spoolman ({type(e.reason).__name__})"}
+-    except (TimeoutError, http.client.HTTPException, ConnectionError) as e:
+-        # The request may have been sent and applied before the connection died.
+-        return {"outcome": "uncertain",
+-                "message": ("Spoolman did not answer after the request was sent, so it may or may not have been "
+-                            f"applied ({type(e).__name__}). Check the spool in Spoolman, then Retry or Discard.")}
+-    except Exception as e:
+-        return {"outcome": "error", "message": f"Could not send to Spoolman ({type(e).__name__})"}
++        # Only proven pre-connection failures are safe to retry.
++        import socket
++        if isinstance(e.reason, (socket.gaierror, ConnectionRefusedError)):
++            return {"outcome": "error", "message": "Could not reach Spoolman"}
++        return {"outcome": "uncertain", "message": "Verify delivery before retrying"}
++    except Exception:
++        return {"outcome": "uncertain", "message": "Verify delivery before retrying"}
 diff --git a/stats.py b/stats.py
 index dd4ccff..7744c4f 100644
 --- a/stats.py
 +++ b/stats.py
-@@ -310,4 +310,5 @@ def public_entry(e: dict, base: str = "/api/external/v1", spool_index: dict | No
+@@ -309,6 +309,7 @@ def public_entry(e: dict, base: str = "/api/external/v1", spool_index: dict | No
+         "result_label": RESULT_LABELS[state],
          "cause": cause,
          "print_time_s": _seconds(e),
 +        "accounting_owner": e.get("accounting_owner"),
          "filament_mm": round(float(e.get("filament_mm") or 0), 1),
          "filament_m": round((e.get("filament_mm") or 0) / 1000, 3),
+         "filament_g": round(_grams(e), 1),
 diff --git a/tests/test_accounting_owner_candidate.py b/tests/test_accounting_owner_candidate.py
 new file mode 100755
-index 0000000..40466ec
+index 0000000..74de544
 --- /dev/null
 +++ b/tests/test_accounting_owner_candidate.py
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,404 @@
 +"""Exercise the actual printer transitions against temporary state and a fake inventory."""
 +import asyncio
 +import json
@@ -776,6 +1781,7 @@ index 0000000..40466ec
 +    assert restored.accounting_owner == "external" and restored.total_mm() == 120
 +    old = acct.to_dict()
 +    old.pop("accounting_owner")
++    old.pop("schema_version")  # actual unversioned legacy record
 +    assert PrintAccounting.from_dict(old).accounting_owner == "spooler"
 +
 +
@@ -814,12 +1820,28 @@ index 0000000..40466ec
 +    await p._check_print_transition()
 +
 +
++def create_entry(history_id, printer_id, status):
++    ledger.add(history_id, printer_id, 1, 3, 1000)
++    key = ledger.entry_id(history_id, 1)
++    if status in ("sending", "sent", "failed"):
++        assert ledger.mark_sending(key)
++        if status == "sent":
++            ledger.mark_sent(key)
++        if status == "failed":
++            ledger.mark_failed(key, error="fixture")
++    if status in ("discarded", "dismissed"):
++        assert ledger.discard(key, "fixture")
++        if status == "dismissed":
++            assert ledger.dismiss(key)
++    assert ledger.get(key)["status"] == status
++
++
 +@pytest.mark.parametrize("enabled", [True, False])
 +async def test_external_owner_creates_no_debit_but_keeps_usage_and_old_entries(printer, enabled):
 +    p = printer()
 +    features.set_enabled("spoolman", enabled)
 +    for status in ("pending", "failed", "sending", "sent", "discarded"):
-+        ledger.add(status, p.id, 1, 3, 1000, status=status)
++        create_entry(status, p.id, status)
 +    before = ledger._file().read_bytes()
 +    await sample(p, 0)
 +    await sample(p, 13)
@@ -960,7 +1982,7 @@ index 0000000..40466ec
 +@pytest.mark.parametrize("status", ledger.STATUSES)
 +def test_handover_checks_only_unsettled_debits_for_this_printer(status):
 +    assert not ledger.has_unsettled("fixture")
-+    ledger.add("previous", "fixture", 1, 3, 1000, status=status)
++    create_entry("previous", "fixture", status)
 +    assert ledger.has_unsettled("fixture") == (status in ledger.UNSENT)
 +    assert not ledger.has_unsettled("other")
 +
@@ -1013,11 +2035,158 @@ index 0000000..40466ec
 +    await sample(p, 9, 1000)
 +    [entry] = persistence.load_history()
 +    assert entry["id"] == saved.print_id and not ledger.all_entries()
++
++
++@pytest.mark.parametrize("adapter", [MoonrakerConnection, PrusaConnection])
++@pytest.mark.parametrize("value", [True, 123, ["fake"], {"v": 1}, " ? "])
++async def test_invalid_firmware_response_is_never_stringified(adapter, value):
++    import firmware
++    p = adapter("fixture", "printer.invalid", "Fixture")
++    p._req = AsyncMock(return_value={"result": {"software_version": value}, "firmware": value})
++    await p._fetch_version()
++    assert p.firmware_version is None
++    assert firmware.last_seen(p.id) is None
++
++
++async def test_retry_after_crash_keeps_exact_debit_identity_and_weight(printer, monkeypatch):
++    p = printer(owner="spooler")
++    p.status = {"PrintInfo": {"Status": 13, "Filename": "sample.gcode", "TotalExtrusion": 600}}
++    await p._check_print_transition()
++    p.status["PrintInfo"].update(Status=9, TotalExtrusion=1000)
++    with monkeypatch.context() as m:
++        m.setattr(base, "clear_active", Mock(side_effect=OSError("interrupted")))
++        with pytest.raises(OSError):
++            await p._check_print_transition()
++    [before] = ledger.all_entries()
++    assert before["spool_id"] is None
++    monkeypatch.setattr(base, "last_spool_info", lambda _: {"status": "found", "spool_id": 1})
++    q = printer(owner="spooler")
++    q.status = {"PrintInfo": {"Status": 0}}
++    await q._check_print_transition()
++    assert ledger.all_entries() == [before]
++    assert len(persistence.load_history()) == 1
++    assert printaccount.load_active(p.id) is None
++
++
++async def test_crash_before_ledger_replaying_different_job_keeps_final_usage(printer, monkeypatch):
++    p = printer(owner="spooler")
++    await sample(p, 13, 600)
++    with monkeypatch.context() as m:
++        m.setattr(ledger, "add", Mock(side_effect=OSError("interrupted")))
++        with pytest.raises(OSError):
++            await sample(p, 9, 1000)
++    q = printer()
++    await sample(q, 13, 100, filename="new.gcode")
++    [old] = ledger.all_entries()
++    assert old["mm"] == 1000 and old["spool_id"] == 1
++    assert q._acct.filename == "new.gcode" and q._acct.accounting_owner == "external"
++
++
++async def test_queue_start_cannot_overwrite_saved_job(printer):
++    p = printer(owner="spooler")
++    await sample(p, 13, 600)
++    p.save_accounting_now()
++    q = printer()
++    q._pending_job_id = "new"
++    await sample(q, 13, 0, filename="new.gcode")
++    assert [row["mm"] for row in ledger.all_entries()] == [600]
++    assert q._acct.job_id == "new"
++
++
++async def test_legacy_record_does_not_assume_local_after_external_handover(printer):
++    p = printer()
++    old = PrintAccounting().to_dict()
++    old.pop("schema_version")
++    old.pop("accounting_owner")
++    printaccount._file().write_text(json.dumps({p.id: old}))
++    with pytest.raises(ValueError, match="legacy"):
++        await sample(p, 13, 600)
++    assert not ledger.all_entries()
++
++
++@pytest.mark.parametrize("value", [None, "", False, [], {}, -1, "600", float("inf")])
++def test_bad_samples_do_not_create_a_phantom_reset(value):
++    acct = PrintAccounting()
++    acct.observe(500)
++    acct.observe(value)
++    acct.observe(700)
++    assert acct.total_mm() == 700 and acct.resets == 0
++
++
++def test_never_save_invalid_or_overwrite_damaged_records():
++    acct = PrintAccounting()
++    acct.observe(200)
++    acct.snapshot_mm = 99
++    with pytest.raises(ValueError):
++        printaccount.save_active("fixture", acct)
++    assert not printaccount._file().exists()
++    raw = json.dumps({"other": {"print_id": "partial"}})
++    printaccount._file().write_text(raw)
++    with pytest.raises(ValueError):
++        printaccount.save_active("fixture", PrintAccounting())
++    assert printaccount._file().read_text() == raw
++
++
++async def test_corrupt_closing_snapshot_never_retargets_or_clears_a_debit(printer, monkeypatch):
++    p = printer(owner="spooler")
++    await sample(p, 13, 600)
++    monkeypatch.setattr(ledger, "add", Mock(side_effect=OSError("interrupted")))
++    with pytest.raises(OSError):
++        await sample(p, 9, 1000)
++    snapshot = json.loads(printaccount._file().read_text())
++    assert snapshot[p.id]["schema_version"] == 2
++    snapshot[p.id]["closing"].pop("fallback")
++    damaged = json.dumps(snapshot)
++    printaccount._file().write_text(damaged)
++    with pytest.raises(ValueError, match="accounting"):
++        await sample(printer(), 0)
++    assert printaccount._file().read_text() == damaged and not ledger.all_entries()
++
++
++@pytest.mark.parametrize("status", [0, 13])
++async def test_pre_snapshot_obligation_prevents_ambiguous_replay(printer, status):
++    p = printer(owner="spooler")
++    saved = PrintAccounting(filename="sample.gcode")
++    saved.observe(125)
++    printaccount.save_active(p.id, saved)
++    ledger.add(saved.print_id, p.id, 3, 5, 125)
++    before = ledger.all_entries()
++    with pytest.raises(ValueError, match="Reconcile"):
++        await sample(p, status, 150)
++    assert printaccount.load_active(p.id).to_dict() == saved.to_dict()
++    assert not persistence.load_history()
++    assert ledger.all_entries() == before
+diff --git a/tests/test_base_transitions.py b/tests/test_base_transitions.py
+index 0cad6d8..70ff2be 100644
+--- a/tests/test_base_transitions.py
++++ b/tests/test_base_transitions.py
+@@ -675,10 +675,16 @@ async def test_an_already_written_entry_is_not_appended_again(printer):
+     persistence.append_history({"id": saved.print_id, "filename": "a.gcode", "filament_mm": 250.0})
+     printer._last_print_status = None
+     _set_status(printer, 9, TotalExtrusion=400, Filename="a.gcode", PrintTime=300)
+-    await printer._check_print_transition()
+-
+-    # A crash between the append and clear_active() leaves this exact state; the
+-    # retry must not write the print twice.
++    # Without a frozen closing decision the existing history cannot prove
++    # delivery. Keep both records unchanged for manual reconciliation.
++    import ledger
++    from printaccount import load_active
++    before = persistence.load_history()
++    with pytest.raises(ValueError, match="Reconcile"):
++        await printer._check_print_transition()
++    assert load_active("pid1").to_dict() == saved.to_dict()
++    assert ledger.all_entries() == []
++    assert persistence.load_history() == before
+     assert len(persistence.load_history()) == 1
+ 
+ 
 diff --git a/tests/test_external_token_visibility.py b/tests/test_external_token_visibility.py
 index e5e4139..a244902 100644
 --- a/tests/test_external_token_visibility.py
 +++ b/tests/test_external_token_visibility.py
-@@ -235,2 +235,14 @@ def test_the_frozen_set_does_not_follow_later_role_changes(two_printers, history
+@@ -234,3 +234,15 @@ def test_the_frozen_set_does_not_follow_later_role_changes(two_printers, history
+ 
      assert _call("GET", "/api/external/v1/history", key)[1]["total"] == 1
      assert _call("GET", f"/api/external/v1/history/{B}", key)[0] == 404
 +
@@ -1032,11 +2201,37 @@ index e5e4139..a244902 100644
 +    [item] = data["items"]
 +    assert item["accounting_owner"] == "external" and "moonraker_port" not in item
 +    assert item["active_accounting_owner"] is None
+diff --git a/tests/test_filament_ledger.py b/tests/test_filament_ledger.py
+index 2b94870..1f9248f 100644
+--- a/tests/test_filament_ledger.py
++++ b/tests/test_filament_ledger.py
+@@ -562,6 +562,7 @@ async def test_active_state_file_is_cleared_when_the_print_ends(make_printer):
+ 
+ class _Req:
+     def __init__(self, path):
++        self.headers = {}
+         self.path, self.out = path, None
+ 
+     def _read_body(self):
+@@ -570,6 +571,12 @@ class _Req:
+     def _json(self, data, code=200):
+         self.out = (code, data)
+ 
++    def _visible_history(self, rows):
++        return rows
++
++    def _can_see_printer(self, printer_id):
++        return True
++
+     def _ledger_changed(self):
+         pass
+ 
 diff --git a/tests/test_firmware.py b/tests/test_firmware.py
 index 27b0b87..76a07b1 100644
 --- a/tests/test_firmware.py
 +++ b/tests/test_firmware.py
-@@ -39,8 +39,39 @@ def test_exact_pattern_and_case(tested):
+@@ -38,10 +38,41 @@ def test_exact_pattern_and_case(tested):
+ 
  
  def test_unknown_version_gives_no_verdict(tested):
 -    for v in (None, "", "   "):
@@ -1077,6 +2272,382 @@ index 27b0b87..76a07b1 100644
 +
  def test_printer_type_with_nothing_listed_is_untested_not_an_error(tested):
      assert firmware.is_tested("moonraker", "v0.12.0") is False
+     assert firmware.is_tested("nonsense", "1") is False
+diff --git a/tests/test_last_seen.py b/tests/test_last_seen.py
+index 5cda0db..72b5c48 100644
+--- a/tests/test_last_seen.py
++++ b/tests/test_last_seen.py
+@@ -114,9 +114,10 @@ def test_migration_reads_and_writes_under_one_lock(monkeypatch):
+     held = []
+     real = persistence.load_history
+ 
+-    def spying_load():
++    def spying_load(*, strict=False):
++        assert strict is True
+         held.append(persistence._HISTORY_LOCK.locked())
+-        return real()
++        return real(strict=strict)
+     monkeypatch.setattr(persistence, "load_history", spying_load)
+     persistence.migrate_history_ids()
+     assert held == [True]
+diff --git a/tests/test_ledger_http_review.py b/tests/test_ledger_http_review.py
+new file mode 100644
+index 0000000..65eaa81
+--- /dev/null
++++ b/tests/test_ledger_http_review.py
+@@ -0,0 +1,106 @@
++"""No sockets or authentication secrets. Exercise the real HTTP dispatch and storage."""
++
++import io
++import json
++
++import pytest
++
++import diagnostics
++import features
++import http_handler
++import ledger
++import persistence
++
++BASE = "/api/spoolman-ledger"
++ENTRY = BASE + "/sample%3A1"
++ROUTES = [("GET", BASE), ("POST", ENTRY + "/retry"), ("DELETE", ENTRY)]
++
++
++@pytest.fixture(autouse=True)
++def signed_in(monkeypatch):
++    monkeypatch.setattr(http_handler, "_auth_ok", lambda h: True)
++    monkeypatch.setattr(http_handler, "current_user", lambda h: "")
++    monkeypatch.setattr(http_handler, "has_permission", lambda h, permission: True)
++    features.set_enabled("spoolman", True)
++
++
++def request(method, path, length="0"):
++    handler = object.__new__(http_handler.SPHandler)
++    handler.command, handler.path = method, path
++    handler.request_version, handler.requestline = "HTTP/1.1", f"{method} {path} HTTP/1.1"
++    handler.headers = {"Content-Length": length}
++    handler.rfile, handler.wfile = io.BytesIO(), io.BytesIO()
++    getattr(handler, "do_" + method)()
++    header, _, payload = handler.wfile.getvalue().partition(b"\r\n\r\n")
++    assert b"Content-Type: application/json" in header
++    return int(header.split()[1]), json.loads(payload)
++
++
++@pytest.mark.parametrize(("method", "path"), ROUTES)
++@pytest.mark.parametrize("damage", ["[", '[{"id": "sample:1"}]', "[" * 2000], ids=["truncated", "incomplete", "nested"])
++def test_unavailable_then_repaired(method, path, damage):
++    ledger.add("sample", "fixture", 1, 2, 300)
++    original = ledger._file().read_bytes()
++    ledger._file().write_text(damage)
++    status, data = request(method, path)
++    assert status == 503 and set(data) == {"error"} and "unavailable" in data["error"]
++    assert diagnostics.recent_records(1)[0]["message"] == f"{method} {BASE}"
++    assert ledger._file().read_text() == damage
++    ledger._file().write_bytes(original)
++    assert request(method, path)[0] == 200
++    assert ledger.get("sample:1")["status"] == ("discarded" if method == "DELETE" else "pending")
++
++
++@pytest.mark.parametrize(("method", "path"), ROUTES)
++def test_io_error_redacted(method, path, monkeypatch, capsys):
++    ledger.add("sample", "fixture", 1, 2, 300)
++    original = ledger._file().read_bytes()
++
++    def fail(*args, **kwargs):
++        raise OSError("sensitive detail")
++
++    with monkeypatch.context() as m:
++        if method == "GET":
++            m.setattr(ledger, "_read_entries", fail)
++        else:
++            m.setattr(persistence, "_atomic_write", fail)
++        status, data = request(method, path)
++    assert status == 503 and "error" in data
++    assert "sensitive detail" not in str(data) + str(capsys.readouterr())
++    assert ledger._file().read_bytes() == original
++    assert request(method, path)[0] == 200
++
++
++def test_visibility_counts_and_actions(monkeypatch):
++    ledger.add("sample", "hidden", 1, 2, 300)
++    ledger.add("other", "visible", 2, 1, 100)
++    monkeypatch.setattr(http_handler, "AUTH_ENABLED", True)
++    monkeypatch.setattr(http_handler, "current_user", lambda h: "reader")
++    monkeypatch.setattr(http_handler.users, "visible_printer_ids", lambda u, ids: {"visible"})
++    monkeypatch.setattr(http_handler.users, "can_see_printer", lambda u, pid: pid == "visible")
++    status, data = request("GET", BASE)
++    assert status == 200 and data["summary"] == {"unsent": 1, "attention": 0}
++    assert [row["printer_id"] for row in data["items"]] == ["visible"]
++    for method, path in ROUTES[1:]:
++        assert request(method, path)[0] == 404
++    assert ledger.get("sample:1")["status"] == "pending"
++
++
++def test_restrictions_checked_before_ledger(monkeypatch):
++    ledger._file().write_text("[")
++    features.set_enabled("spoolman", False)
++    for method, path in ROUTES:
++        assert request(method, path)[0] == 403
++    features.set_enabled("spoolman", True)
++    monkeypatch.setattr(http_handler, "has_permission", lambda h, perm: False)
++    for method, path in ROUTES[1:]:
++        assert request(method, path)[0] == 403
++    monkeypatch.setattr(http_handler, "_auth_ok", lambda h: False)
++    for method, path in ROUTES:
++        assert request(method, path)[0] == 401
++
++
++def test_oversized_action_does_not_mutate():
++    ledger.add("sample", "fixture", 1, 2, 300)
++    assert request("DELETE", ENTRY, str(http_handler.MAX_BODY + 1))[0] == 413
++    assert ledger.get("sample:1")["status"] == "pending"
+diff --git a/tests/test_ledger_recovery.py b/tests/test_ledger_recovery.py
+new file mode 100644
+index 0000000..1f515cb
+--- /dev/null
++++ b/tests/test_ledger_recovery.py
+@@ -0,0 +1,147 @@
++"""Exercise the actual persistence layer and sender using only synthetic input."""
++import asyncio
++from unittest.mock import Mock
++from urllib.error import HTTPError, URLError
++
++import pytest
++
++import ledger
++import persistence
++import printaccount
++import spoolman
++
++
++def add(hid="job"):
++    assert ledger.add(hid, "fixture", 7, 5.0, 100.0)
++    return hid + ":7"
++
++
++def test_accepted_put_without_receipt_never_replayed(monkeypatch):
++    eid = add()
++    use = Mock(return_value={"outcome": "ok"})
++    with monkeypatch.context() as patch:
++        patch.setattr(ledger, "mark_sent", Mock(side_effect=OSError()))
++        with pytest.raises(OSError):
++            ledger.process_due(use, None)
++    assert ledger.get(eid)["status"] == "sending"
++    assert ledger.recover_interrupted() == 1
++    assert ledger.recover_interrupted() == 0
++    assert ledger.process_due(use, None) == 0
++    use.assert_called_once_with(7, 5.0)
++    assert ledger.get(eid)["next_try_at"] is None
++    assert ledger.has_unsettled("fixture")
++
++
++@pytest.mark.parametrize("retry", [True, False])
++def test_stale_selection_cannot_bypass_hold_or_backoff(retry):
++    eid = add()
++    assert ledger.due(now=10)[0]["id"] == eid
++    assert ledger.mark_sending(eid, now=10)
++    assert not ledger.discard(eid, "conflict")
++    assert not ledger.retry_now(eid)
++    ledger.mark_failed(eid, "check", retry=retry, now=10)
++    assert ledger.mark_sending(eid, now=10) is None
++    assert ledger.retry_now(eid)
++    assert ledger.mark_sending(eid, now=11)
++    ledger.mark_sent(eid)
++    with pytest.raises(ValueError):
++        ledger.mark_failed(eid, "stale")
++    assert ledger.get(eid)["status"] == "sent"
++
++
++@pytest.mark.parametrize("out", [None, {}, {"outcome": "new"}, TimeoutError()])
++def test_unknown_delivery_is_held(out):
++    eid = add()
++    use = Mock(side_effect=[out])
++    assert ledger.process_due(use, None) == 1
++    assert ledger.process_due(use, None) == 0
++    assert ledger.get(eid)["next_try_at"] is None
++    assert use.call_count == 1
++
++
++@pytest.mark.parametrize("error,outcome", [
++    (URLError(TimeoutError()), "uncertain"),
++    (URLError(ConnectionRefusedError()), "error"),
++    (HTTPError("", 503, "", {}, None), "uncertain"),
++    (HTTPError("", 404, "", {}, None), "not_found"),
++    (ValueError(), "uncertain"),
++])
++def test_delivery_outcomes(monkeypatch, error, outcome):
++    monkeypatch.setattr(spoolman, "get_spoolman_url", lambda: "https://fixture.invalid")
++    send = Mock(side_effect=error)
++    monkeypatch.setattr(spoolman.urllib.request, "urlopen", send)
++    assert spoolman.spoolman_use(7, 5.0)["outcome"] == outcome
++    assert send.call_count == 1
++
++
++@pytest.mark.parametrize("fields", [
++    {"status": "sent", "attempts": 1, "sent_at": 1},
++    {"status": "sending", "next_try_at": None},
++    {"status": "failed", "attempts": 1},
++    {"status": "discarded"},
++    {"sent_at": 1},
++    {"next_try_at": None},
++    {"status": ["pending"]},
++])
++def test_reject_invalid_write_without_replacing_file(fields):
++    eid = add()
++    before = ledger._file().read_bytes()
++    with pytest.raises(ValueError):
++        ledger._save([dict(ledger.get(eid), **fields)])
++    assert ledger._file().read_bytes() == before
++
++
++@pytest.mark.parametrize("raw", ['[', '[{"id":1,"id":2}]', '[null]', '[{"v":NaN}]'])
++def test_unreadable_history_blocks_append_and_update(raw):
++    persistence.HISTORY_FILE.write_text(raw)
++    with pytest.raises(ValueError):
++        persistence.append_history({"id": "new"})
++    with pytest.raises(ValueError):
++        persistence.update_history_entry("new", {})
++    with pytest.raises(ValueError):
++        persistence.migrate_history_ids()
++    assert persistence.HISTORY_FILE.read_text() == raw
++
++
++def test_repair_after_startup_resumes_only_safe_work():
++    async def exercise():
++        held = add()
++        ready = add("next")
++        assert ledger.mark_sending(held)
++        path = ledger._file()
++        backup = path.read_bytes()
++        path.write_text("[")
++        use = Mock(return_value={"outcome": "ok"})
++        events = asyncio.Queue()
++        sender = asyncio.create_task(ledger.sender_loop(
++            lambda: True, use, None, on_change=events.put_nowait, tick_s=60))
++        try:
++            assert await asyncio.wait_for(events.get(), 5) == {"unavailable": True}
++            assert ledger.has_unsettled("fixture")
++            assert path.read_text() == "["
++            use.assert_not_called()
++            path.write_bytes(backup)
++            ledger.kick()
++            assert not (await asyncio.wait_for(events.get(), 5)).get("unavailable")
++            assert ledger.get(held)["status"] == "failed"
++            assert ledger.get(held)["next_try_at"] is None
++            assert ledger.get(ready)["status"] == "sent"
++            use.assert_called_once_with(7, 5.0)
++        finally:
++            sender.cancel()
++            with pytest.raises(asyncio.CancelledError):
++                await sender
++    asyncio.run(exercise())
++
++
++def test_dangling_links_do_not_count_as_missing_data(tmp_path):
++    for path in (ledger._file(), persistence.HISTORY_FILE, printaccount._file()):
++        path.symlink_to(tmp_path / "missing")
++    with pytest.raises(ValueError):
++        ledger.all_entries()
++    with pytest.raises(ValueError):
++        persistence.append_history({"id": "sample"})
++    with pytest.raises(ValueError):
++        printaccount.load_active("fixture")
++    assert ledger.has_unsettled("fixture")
++    assert not (tmp_path / "missing").exists()
+diff --git a/tests/test_ledger_validation_review.py b/tests/test_ledger_validation_review.py
+new file mode 100644
+index 0000000..5da93f0
+--- /dev/null
++++ b/tests/test_ledger_validation_review.py
+@@ -0,0 +1,87 @@
++import copy
++import json
++import unittest
++import ledger
++
++
++class LedgerValidationTests(unittest.TestCase):
++    def setUp(self):
++        self.row = dict(id='sample:1', history_id='sample', printer_id='fixture',
++                        spool_id=1, grams=1.5, mm=100, created_at=1000,
++                        status='pending', attempts=0, last_error=None,
++                        sent_at=None, next_try_at=0, location=None, note=None)
++
++    def parse(self, rows):
++        return ledger.parse_ledger(json.dumps(rows))
++
++    def reject(self, **changes):
++        row = dict(self.row, **changes)
++        with self.assertRaises(ValueError):
++            self.parse([row])
++
++    def test_valid(self):
++        self.assertEqual(self.parse([self.row]), [self.row])
++
++    def test_empty(self):
++        self.assertEqual(self.parse([]), [])
++
++    def test_all_existing_statuses(self):
++        for status in ledger.STATUSES:
++            row = dict(self.row, status=status, attempts=int(status in ("sent", "sending", "failed")),
++                       next_try_at=0 if status == "pending" else None,
++                       sent_at=1001 if status == "sent" else None,
++                       last_error="fixture" if status == "failed" else None)
++            self.parse([row])
++
++    def test_duplicate_rows(self):
++        with self.assertRaises(ValueError):
++            self.parse([self.row, self.row])
++
++    def test_duplicate_key(self):
++        raw = json.dumps([self.row]).replace('"grams": 1.5', '"grams": 1.5, "grams": 9')
++        with self.assertRaises(ValueError):
++            ledger.parse_ledger(raw)
++
++    def test_quantities(self):
++        for field in ('grams', 'mm'):
++            for value in (float('nan'), float('inf'), -1, True, '2', None, 10**400):
++                with self.subTest(field=field, value=value):
++                    self.reject(**{field: value})
++
++    def test_timestamps_and_attempts(self):
++        for field in ('created_at', 'attempts', 'next_try_at', 'sent_at'):
++            for value in (-1, True, '1', 1.1):
++                self.reject(**{field: value})
++
++    def test_missing_fields(self):
++        for field in self.row:
++            row = copy.deepcopy(self.row)
++            row.pop(field)
++            with self.assertRaises(ValueError):
++                self.parse([row])
++
++    def test_invalid_identity(self):
++        self.reject(id='different:1')
++        self.reject(printer_id='')
++        self.reject(spool_id=True)
++        self.reject(spool_id=-1)
++
++    def test_late_spool_assignment_preserves_key(self):
++        row = dict(self.row, id='sample:none', spool_id=42)
++        self.assertEqual(self.parse([row]), [row])
++
++    def test_invalid_status(self):
++        self.reject(status='unknown')
++        self.reject(status=None)
++
++    def test_invalid_shape(self):
++        for value in ({}, None, [None]):
++            with self.assertRaises(ValueError):
++                self.parse(value)
++
++    def test_invalid_text(self):
++        self.reject(note={})
++        self.reject(last_error=123)
++
++if __name__ == '__main__':
++    unittest.main()
 diff --git a/tests/test_printer_options_candidate.py b/tests/test_printer_options_candidate.py
 new file mode 100755
 index 0000000..ccb35d7
@@ -1115,12 +2686,111 @@ index 0000000..ccb35d7
 +            with self.subTest(v=v), self.assertRaises(ValueError): accounting_owner(v)
 +
 +if __name__ == '__main__': unittest.main()
+diff --git a/tests/test_review_state_hardening.py b/tests/test_review_state_hardening.py
+new file mode 100644
+index 0000000..a8705a0
+--- /dev/null
++++ b/tests/test_review_state_hardening.py
+@@ -0,0 +1,93 @@
++"""Regression tests for the supplemental Spooler state-validation changes."""
++import copy
++import json
++import unittest
++from pathlib import Path
++from tempfile import TemporaryDirectory
++from unittest.mock import patch
++
++import firmware
++import persistence
++import printaccount
++
++
++class StateHardeningTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        patcher = patch.object(persistence, 'DATA_DIR', Path(self.tmp.name))
++        patcher.start()
++        self.addCleanup(patcher.stop)
++        self.account = printaccount.PrintAccounting(accounting_owner='external', current_spool=1)
++        self.account.observe(100)
++        self.account.switch_spool(2)
++        self.account.observe(150)
++        self.record = self.account.to_dict()
++        self.record.setdefault('schema_version', 1)  # exercise new-format input on either revision
++
++    def load(self, record):
++        printaccount._file().write_text(json.dumps({'fixture': record}))
++        return printaccount.load_active('fixture')
++
++    def test_roundtrip(self):
++        self.assertEqual(self.account.to_dict().get('schema_version'), 1)
++        restored = self.load(self.record)
++        self.assertEqual(restored.accounting_owner, 'external')
++        self.assertEqual(restored.finish(), {1: 100.0, 2: 50.0})
++
++    def test_legacy_migration(self):
++        old = copy.deepcopy(self.record)
++        old.pop('schema_version')
++        old.pop('accounting_owner')
++        self.assertEqual(self.load(old).accounting_owner, 'spooler')
++
++    def test_unversioned_external_migration(self):
++        old = copy.deepcopy(self.record)
++        old.pop('schema_version')
++        self.assertEqual(self.load(old).accounting_owner, 'external')
++
++    def test_incomplete(self):
++        for field in ('accounting_owner', 'per_spool', 'snapshot_mm'):
++            with self.subTest(field=field):
++                bad = copy.deepcopy(self.record)
++                bad.pop(field)
++                with self.assertRaises(ValueError):
++                    self.load(bad)
++        with self.assertRaises(ValueError):
++            self.load({'print_id': 'fixture'})
++
++    def test_invalid_numbers(self):
++        for value in (float('nan'), float('inf'), -1, True, '2'):
++            with self.subTest(value=value):
++                bad = copy.deepcopy(self.record)
++                bad['carry_mm'] = value
++                with self.assertRaises(ValueError):
++                    self.load(bad)
++
++    def test_duplicate_owner(self):
++        raw = json.dumps({'fixture': self.record}).replace('"accounting_owner": "external"', '"accounting_owner": "external", "accounting_owner": "spooler"')
++        printaccount._file().write_text(raw)
++        with self.assertRaises(ValueError):
++            printaccount.load_active('fixture')
++
++    def test_share_invariant(self):
++        bad = copy.deepcopy(self.record)
++        bad['per_spool'][0][1] += 5
++        with self.assertRaises(ValueError):
++            self.load(bad)
++
++    def test_duplicate_spool(self):
++        bad = copy.deepcopy(self.record)
++        bad['per_spool'].append([1, 0])
++        with self.assertRaises(ValueError):
++            self.load(bad)
++
++    def test_invalid_samples(self):
++        for val in (-1, float('inf'), float('nan'), True):
++            self.account.observe(val)
++            self.assertEqual(self.account.total_mm(), 150)
++
++    def test_firmware_types(self):
++        for val in (None, '', '  ', '?', ' ? ', True, 123, {}, []):
++            self.assertIsNone(firmware.reported_version(val))
++        self.assertEqual(firmware.reported_version(' V2.0 '), 'V2.0')
 diff --git a/tests/test_settings_roundtrip.py b/tests/test_settings_roundtrip.py
 new file mode 100755
-index 0000000..25860e6
+index 0000000..5c2845f
 --- /dev/null
 +++ b/tests/test_settings_roundtrip.py
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,208 @@
 +"""Offline driver, persistence, browser and scoped HTTP contract tests."""
 +import asyncio
 +from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1249,6 +2919,7 @@ index 0000000..25860e6
 +    before = ledger.all_entries()
 +    assert await request("update_printer", **change)
 +    assert ledger.all_entries() == before and p.accounting_owner == "spooler"
++    assert ledger.mark_sending(before[0]["id"])
 +    ledger.mark_sent(before[0]["id"])
 +    ledger.add("other", "other", 2, 1.8, 600)
 +    before = ledger.all_entries()
@@ -1329,10 +3000,11 @@ index 0000000..25860e6
 +            mock.shutdown()
 +            worker.join()
 diff --git a/web/e2e/smoke.spec.ts b/web/e2e/smoke.spec.ts
-index 01030f2..86309a5 100644
+index 01030f2..57dfdfd 100644
 --- a/web/e2e/smoke.spec.ts
 +++ b/web/e2e/smoke.spec.ts
-@@ -66,2 +66,66 @@ test("a request someone makes shows up in the Inbox count on the Printers page",
+@@ -65,3 +65,96 @@ test("a request someone makes shows up in the Inbox count on the Printers page",
+ 	await page.reload();
  	await expect(inbox).toContainText('1 waiting');
  });
 +
@@ -1399,11 +3071,41 @@ index 01030f2..86309a5 100644
 +		expect(sent[1]).toMatchObject({ action: 'add_printer', accounting_owner: 'external', moonraker_port: 80 });
 +	});
 +}
++
++// A service worker could bypass Playwright's interception of the ledger.
++test.describe('mock inventory', () => {
++	test.use({ serviceWorkers: 'block' });
++
++	test('a ledger outage hides unsafe actions until a successful reload', async ({ page }) => {
++		await signIn(page, 'boss');
++		await page.routeWebSocket(/.*/, () => {});
++		await page.route('**/api/features', (route) => route.fulfill({ json: [{ key: 'spoolman', enabled: true }] }));
++		await page.route('**/api/spoolman/**', (route) => route.fulfill({ json: [] }));
++		let repaired = false;
++		const outage = { status: 503, json: { error: 'unavailable' } };
++		await page.route('**/api/spoolman-ledger', (route) => route.fulfill(repaired ? {
++			json: { items: [{ id: 'fixture', status: 'failed', grams: 1 }], summary: { attention: 1, unsent: 1 } }
++		} : outage));
++		await page.route('**/api/spoolman-ledger/**', (route) => route.fulfill(outage));
++		await page.goto('/spools');
++		const reload = page.getByRole('button', { name: 'Reload ledger' });
++		const retry = page.getByRole('button', { name: 'Try again now' });
++		await expect(reload).toBeVisible();
++		await expect(retry).toHaveCount(0);
++		repaired = true;
++		await reload.click();
++		await expect(retry).toBeVisible();
++		await retry.click();
++		await expect(reload).toBeVisible();
++		await expect(retry).toHaveCount(0);
++	});
++});
 diff --git a/web/src/lib/spooler/AddPrinterDialog.svelte b/web/src/lib/spooler/AddPrinterDialog.svelte
 index 13c03d3..d237fcb 100644
 --- a/web/src/lib/spooler/AddPrinterDialog.svelte
 +++ b/web/src/lib/spooler/AddPrinterDialog.svelte
-@@ -10,4 +10,7 @@
+@@ -9,6 +9,9 @@
+ 	import { toast } from 'svelte-sonner';
  	import { Search, Plus, LoaderCircle } from '@lucide/svelte';
  	import { live } from './live.svelte';
 +	import PrinterOptions from './PrinterOptions.svelte';
@@ -1411,21 +3113,27 @@ index 13c03d3..d237fcb 100644
 +	import type { AccountingOwner } from './types';
  
  	const TYPES = [
-@@ -22,4 +25,6 @@
+ 		['cc1', 'CC1 – Centauri Carbon 1 (WebSocket/SDCP)'],
+@@ -21,6 +24,8 @@
+ 	let ip = $state('');
  	let type = $state('cc1');
  	let code = $state('');
 +	let owner = $state<AccountingOwner>('spooler');
 +	let port = $state<number | undefined>(DEFAULT_PORT);
  	const needsKey = $derived(type !== 'cc1');
  	const keyLabel = $derived(type === 'cc2' ? 'MQTT password' : 'API key');
-@@ -34,4 +39,6 @@
+ 	const keyHint = $derived(type === 'moonraker' ? 'API key (optional)' : type === 'prusa' ? 'API key from PrusaLink settings' : '12345');
+@@ -33,6 +38,8 @@
+ 		ip = a.ip ?? '';
  		type = a.type ?? 'cc1';
  		code = '';
 +		owner = 'spooler';
 +		port = DEFAULT_PORT;
  		if (a.scan) live.discover();
  		// A CC2 from a scan only needs its access code.
-@@ -41,5 +48,11 @@
+ 		if (a.ip && a.type === 'cc2') setTimeout(() => codeInput?.focus(), 100);
+@@ -40,13 +47,19 @@
+ 
  	function add() {
  		if (!ip.trim()) return toast.error('Enter an IP address');
 -		live.send({ action: 'add_printer', ip: ip.trim(), name: name.trim() || undefined, printer_type: type, access_code: code.trim() });
@@ -1438,49 +3146,97 @@ index 13c03d3..d237fcb 100644
 +		if (!sent) return toast.error('Wait for Spooler to reconnect and try again');
  		live.addPrinter = null;
  	}
-@@ -47,5 +60,5 @@
+ </script>
  
  <Dialog.Root open={!!live.addPrinter} onOpenChange={(o) => !o && (live.addPrinter = null)}>
 -	<Dialog.Content class="sm:max-w-md">
 +	<Dialog.Content class="max-h-[90dvh] grid-cols-1 overflow-y-auto sm:max-w-md">
  		<Dialog.Header>
  			<Dialog.Title>Add printer</Dialog.Title>
-@@ -72,4 +85,5 @@
+ 		</Dialog.Header>
+@@ -71,6 +84,7 @@
+ 					{#each TYPES as [v, label] (v)}<option value={v}>{label}</option>{/each}
  				</select>
  			</div>
 +			<PrinterOptions {type} bind:owner bind:port />
  			{#if needsKey}
  				<div class="space-y-1.5"><Label for="ap-code">{keyLabel}</Label><Input id="ap-code" type="password" maxlength={64} placeholder={keyHint} bind:value={code} bind:ref={codeInput} /></div>
+ 			{/if}
 diff --git a/web/src/lib/spooler/Footer.svelte b/web/src/lib/spooler/Footer.svelte
-index 8d0f218..c25c24d 100644
+index 8d0f218..62f976c 100644
 --- a/web/src/lib/spooler/Footer.svelte
 +++ b/web/src/lib/spooler/Footer.svelte
-@@ -7,5 +7,5 @@
+@@ -6,7 +6,7 @@
+ 	import { Bug, TriangleAlert } from '@lucide/svelte';
  	import { live } from './live.svelte';
  	import ChangelogDialog from './ChangelogDialog.svelte';
 -	import { RELEASES_URL, movedText } from './project';
 +	import { MODIFIED_SOURCE, RELEASES_URL, movedText } from './project';
  	import ReportDialog from './ReportDialog.svelte';
  
-@@ -41,4 +41,6 @@
+ 	type Entry = { version: string; date: string; changes: string[] };
+@@ -40,6 +40,11 @@
+ <div class="mt-auto pt-8"></div>
  <footer class="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-2 border-t pt-4 text-xs">
  	<span class="font-medium">Spooler v2</span>
 +	<a href={MODIFIED_SOURCE} target="_blank" rel="noopener noreferrer"
-+		class="text-foreground underline underline-offset-2">Modified source (private review)</a>
++		class="text-foreground underline underline-offset-2">Modified source (AGPL)</a>
++	{#if live.ledgerUnavailable}
++		<span class="text-warning" role="status">Deduction ledger unavailable. Check Spools.</span>
++	{/if}
  	{#if loginOff}
  		<span class="flex items-center gap-1 text-warning" title="Login is switched off (AUTH_ENABLED=false): anyone on your network can use Spooler, including features that need login.">
+ 			<TriangleAlert class="size-3.5" />Login is off
+diff --git a/web/src/lib/spooler/LedgerCard.svelte b/web/src/lib/spooler/LedgerCard.svelte
+index 639622c..e44c6ff 100644
+--- a/web/src/lib/spooler/LedgerCard.svelte
++++ b/web/src/lib/spooler/LedgerCard.svelte
+@@ -25,14 +25,28 @@
+ 			const ok = await ask({ title: `Discard ${grams(e)} g?`, description: `From ${spoolText(e)}. Spoolman will NOT be told about this filament.`, action: 'Discard', destructive: true });
+ 			if (!ok) return;
+ 		}
++		if (live.ledgerUnavailable) return;
+ 		const r = await fetch(`/api/spoolman-ledger/${encodeURIComponent(e.id ?? '')}${action === 'retry' ? '/retry' : ''}`, { method: action === 'retry' ? 'POST' : 'DELETE' }).catch(() => null);
+-		if (!r?.ok) toast.error(((await r?.json().catch(() => ({})))?.error as string) || 'Could not do that');
++		if (r?.status === 503 || !r) {
++			live.markLedgerUnavailable();
++			toast.error('Check the deduction in Spoolman before trying again.');
++			return;
++		}
++		if (!r.ok) toast.error(((await r?.json().catch(() => ({})))?.error as string) || 'Could not do that');
+ 		else toast(action === 'retry' ? 'Trying again' : 'Done');
+ 		live.loadLedger();
+ 	}
+ </script>
+ 
+-{#if shown.length}
++{#if live.ledgerUnavailable}
++	<Card.Root size="sm" class="border-warning/40 bg-warning/5 mb-4 gap-2 px-4 py-3">
++		<div role="alert">
++			<strong class="text-sm">Deduction ledger unavailable</strong>
++			<p class="text-sm">Ask an admin to check storage. Verify deductions in Spoolman before retrying them.</p>
++		</div>
++		<Button class="self-start" size="sm" variant="outline" onclick={() => live.loadLedger()}>Reload ledger</Button>
++	</Card.Root>
++{:else if shown.length}
+ 	<Card.Root size="sm" class="border-warning/40 bg-warning/5 mb-4 gap-0 px-4 py-3">
+ 		<strong class="text-sm">
+ 			{unsent.length ? `${unsent.length} filament deduction${unsent.length === 1 ? '' : 's'} not yet in Spoolman` : 'Recent filament that was not deducted'}
 diff --git a/web/src/lib/spooler/PrinterCard.svelte b/web/src/lib/spooler/PrinterCard.svelte
 index e36bf94..14a98d9 100644
 --- a/web/src/lib/spooler/PrinterCard.svelte
 +++ b/web/src/lib/spooler/PrinterCard.svelte
-@@ -13,5 +13,5 @@
+@@ -12,7 +12,7 @@
+ 	import { service } from './service.svelte';
  	import { resolve } from '$app/paths';
  	import { ISSUES_URL } from './project';
 -	import { ago, badgeText, cameraSrc, doneAt, duration, faultText, filament, isActive, isPaused, isPrinting, isStale, model, offlineText, pauses, reasonText, singleSpool, slots, stateOf } from './view';
 +	import { ago, badgeText, cameraSrc, doneAt, duration, faultText, filament, isActive, isPaused, isPrinting, isStale, knownFirmware, model, offlineText, pauses, reasonText, singleSpool, slots, stateOf } from './view';
  
  	let { p, spools }: { p: Printer; spools: Spool[] } = $props();
-@@ -64,5 +64,8 @@
+ 
+@@ -63,7 +63,10 @@
+ 			<Card.Title class="text-sm">{p.name}</Card.Title>
  			<Card.Description class="flex flex-wrap items-center gap-x-1.5 text-xs">
  				<span class="truncate">{model(p)}</span>
 -				{#if p.firmware_tested === false && p.firmware_version}
@@ -1490,13 +3246,16 @@ index e36bf94..14a98d9 100644
 +				{#if p.firmware_tested === false && knownFirmware(p.firmware_version)}
  					<a href={ISSUES_URL} target="_blank" rel="noopener" class="text-warning hover:underline"
  						title="Firmware {p.firmware_version} has not been tested with this version of Spooler. If something doesn't work as expected, it may be the firmware. Please report it on GitHub.">⚠ untested firmware</a>
-@@ -183,5 +186,5 @@
+ 				{/if}
+@@ -182,7 +185,7 @@
+ 						<button
  							class="hover:bg-accent flex min-w-0 flex-col items-center gap-1 rounded-lg border p-1.5 text-center disabled:pointer-events-none {s.active ? 'border-primary/60 bg-primary/10' : ''} {s.ask || (s.unlinked && spoolman) ? 'border-warning/40 bg-warning/15' : ''} {s.empty ? 'opacity-50' : ''}"
  							disabled={!spoolman}
 -							title={s.ask ? `Which spool is in slot ${s.n}? Pick it` : s.unlinked && spoolman ? `Slot ${s.n} is loaded, but no spool is linked: its filament isn't tracked` : `Link a spool to slot ${s.n}`}
 +							title={s.ask ? `Which spool is in slot ${s.n}? Pick it` : s.unlinked && spoolman ? `Link slot ${s.n} so Spooler can include the spool in print history` : `Link a spool to slot ${s.n}`}
  							onclick={() => openPicker(s.n - 1)}
  						>
+ 							<Reel pct={s.pct} color={s.color} label={String(s.n)} size={36} />
 diff --git a/web/src/lib/spooler/PrinterOptions.svelte b/web/src/lib/spooler/PrinterOptions.svelte
 new file mode 100755
 index 0000000..85eebba
@@ -1554,13 +3313,16 @@ diff --git a/web/src/lib/spooler/ReportDialog.svelte b/web/src/lib/spooler/Repor
 index 877c228..a065bab 100644
 --- a/web/src/lib/spooler/ReportDialog.svelte
 +++ b/web/src/lib/spooler/ReportDialog.svelte
-@@ -10,4 +10,5 @@
+@@ -9,6 +9,7 @@
+ 	import { toast } from 'svelte-sonner';
  	import { live } from './live.svelte';
  	import { NEW_ISSUE_URL } from './project';
 +	import { knownFirmware } from './view';
  
  	let { open = $bindable(false), version }: { open: boolean; version: string } = $props();
-@@ -35,6 +36,9 @@
+ 
+@@ -34,8 +35,11 @@
+ 
  	function env() {
  		const list = printer === 'none' ? [] : printers.filter((p) => !printer || p.id === printer);
 -		const attrs = (p: (typeof printers)[number]) => p.attrs as { Model?: string; FirmwareVersion?: string };
@@ -1572,11 +3334,13 @@ index 877c228..a065bab 100644
 +		});
  		return ['**Environment**', `- Spooler version: ${version}`, `- Browser: ${navigator.userAgent}`, '- Printer:', ...(lines.length ? lines : ['- (none)'])].join('\n');
  	}
+ 	// Title + body, trimming the oldest log lines until the URL fits.
 diff --git a/web/src/lib/spooler/SpoolPicker.svelte b/web/src/lib/spooler/SpoolPicker.svelte
 index 5c442e4..da721a5 100644
 --- a/web/src/lib/spooler/SpoolPicker.svelte
 +++ b/web/src/lib/spooler/SpoolPicker.svelte
-@@ -164,6 +164,9 @@
+@@ -163,8 +163,11 @@
+ 			<AlertDialog.Header>
  				<AlertDialog.Title>What happened to the spool?</AlertDialog.Title>
  				<AlertDialog.Description>
 -					A print is running in this slot. If the old link was wrong, the whole print is charged to this
@@ -1588,11 +3352,22 @@ index 5c442e4..da721a5 100644
 +					{/if}
  				</AlertDialog.Description>
  			</AlertDialog.Header>
+ 			<AlertDialog.Footer>
 diff --git a/web/src/lib/spooler/live.svelte.ts b/web/src/lib/spooler/live.svelte.ts
-index f74d668..5502ec6 100644
+index f74d668..b2469ba 100644
 --- a/web/src/lib/spooler/live.svelte.ts
 +++ b/web/src/lib/spooler/live.svelte.ts
-@@ -117,5 +117,7 @@ class Live {
+@@ -31,6 +31,8 @@ class Live {
+ 	// Filament deductions Spoolman hasn't taken yet (spoolman_ledger.py), and how many need a person.
+ 	ledger = $state<LedgerItem[]>([]);
+ 	ledgerAttention = $state(0);
++	ledgerUnavailable = $state(false);
++	#ledgerRequest = 0;
+ 	user = $state<string | null>(null);
+ 	perms = $state<string[]>([]);
+ 	permsKnown = $state(false);   // false until /api/me has answered
+@@ -116,7 +118,9 @@ class Live {
+ 	}
  
  	send(obj: object) {
 -		if (this.#ws?.readyState === WebSocket.OPEN) this.#ws.send(JSON.stringify(obj));
@@ -1601,6 +3376,112 @@ index f74d668..5502ec6 100644
 +		return true;
  	}
  
+ 	// Whatever happened while disconnected must not linger: fetch it all again.
+@@ -219,8 +223,12 @@ class Live {
+ 				this.loadSpools();
+ 				break;
+ 			case 'ledger_update':
++				if (msg.unavailable === true) {
++					this.markLedgerUnavailable();
++					break;
++				}
+ 				this.loadSpools();
+-				if (typeof msg.attention === 'number') this.ledgerAttention = msg.attention;
++				// Only the HTTP response is scoped to this user's printers.
+ 				this.loadLedger();
+ 				break;
+ 			// A print was logged: a queued job may have finished, as the previous interface reloaded it.
+@@ -389,17 +397,32 @@ class Live {
+ 		if (r?.ok) this.spools = await r.json();
+ 	}
+ 
++	markLedgerUnavailable() {
++		++this.#ledgerRequest;
++		this.ledgerUnavailable = this.spoolmanOn();
++		this.ledger = [];
++		this.ledgerAttention = 0;
++	}
++
+ 	async loadLedger() {
++		const request = ++this.#ledgerRequest;
+ 		if (!this.spoolmanOn()) {
+ 			this.ledger = [];
+ 			this.ledgerAttention = 0;
++			this.ledgerUnavailable = false;
+ 			return;
+ 		}
+ 		const r = await fetch('/api/spoolman-ledger').catch(() => null);
+-		if (!r?.ok) return;
+-		const d = await r.json();
+-		this.ledger = d.items ?? [];
+-		this.ledgerAttention = d.summary?.attention ?? 0;
++		const d = r?.ok ? await r.json().catch(() => null) : null;
++		// An older response must never re-enable stale actions after a failure.
++		if (request !== this.#ledgerRequest || !this.spoolmanOn()) return;
++		if (!Array.isArray(d?.items) || !Number.isSafeInteger(d.summary?.attention) || d.summary.attention < 0) {
++			this.markLedgerUnavailable();
++			return;
++		}
++		this.ledger = d.items;
++		this.ledgerAttention = d.summary.attention;
++		this.ledgerUnavailable = false;
+ 	}
+ 
+ 	async loadQueue() {
+diff --git a/web/src/lib/spooler/live.test.ts b/web/src/lib/spooler/live.test.ts
+index fbf9751..e93a3d2 100644
+--- a/web/src/lib/spooler/live.test.ts
++++ b/web/src/lib/spooler/live.test.ts
+@@ -33,3 +33,49 @@ describe('Spoolman calls follow the feature switch', () => {
+ 		expect(asked()).toEqual(['/api/spoolman/api/v1/spool', '/api/spoolman-ledger']);
+ 	});
+ });
++
++describe('deduction ledger availability', () => {
++	const healthy = () => Response.json({
++		items: [{ id: 'fixture', status: 'failed' }], summary: { attention: 1, unsent: 1 }
++	});
++	beforeEach(() => {
++		live.applyFeatures([{ key: 'spoolman', enabled: true }]);
++	});
++	afterEach(async () => {
++		live.applyFeatures([]);
++		await live.loadLedger();
++		vi.unstubAllGlobals();
++	});
++
++	it('blocks stale actions on HTTP failure or malformed content and recovers on refresh', async () => {
++		const fetch = vi.fn(async () => healthy());
++		vi.stubGlobal('fetch', fetch);
++		for (const bad of [Response.json({ error: 'unavailable' }, { status: 503 }), new Response('{'), Response.json([])]) {
++			await live.loadLedger();
++			expect(live.ledger).toHaveLength(1);
++			expect(live.ledgerUnavailable).toBe(false);
++			fetch.mockResolvedValueOnce(bad);
++			await live.loadLedger();
++			expect(live.ledgerUnavailable).toBe(true);
++			expect(live.ledger).toHaveLength(0);
++		}
++		await live.loadLedger();
++		expect(live.ledgerUnavailable).toBe(false);
++		expect(live.ledgerAttention).toBe(1);
++	});
++
++	it('ignores a late response after an unavailable push and reloads visible data on recovery', async () => {
++		let finish!: (response: Response) => void;
++		const pending = new Promise<Response>((resolve) => { finish = resolve; });
++		vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('-ledger') ? healthy() : Response.json([]))
++			.mockReturnValueOnce(pending));
++		const earlier = live.loadLedger();
++		live.handle({ type: 'ledger_update', unavailable: true });
++		finish(healthy());
++		await earlier;
++		expect(live.ledgerUnavailable).toBe(true);
++		live.handle({ type: 'ledger_update', unsent: 3, attention: 3 });
++		await vi.waitFor(() => expect(live.ledgerUnavailable).toBe(false));
++		expect(live.ledgerAttention).toBe(1);
++	});
++});
 diff --git a/web/src/lib/spooler/printer-options.test.ts b/web/src/lib/spooler/printer-options.test.ts
 new file mode 100755
 index 0000000..c9423dd
@@ -1680,36 +3561,43 @@ index 0000000..e45951f
 +	return { accounting_owner: owner, moonraker_port: port };
 +}
 diff --git a/web/src/lib/spooler/project.ts b/web/src/lib/spooler/project.ts
-index 7f9efb2..ed8e29a 100644
+index 7f9efb2..f12c71d 100644
 --- a/web/src/lib/spooler/project.ts
 +++ b/web/src/lib/spooler/project.ts
-@@ -6,4 +6,5 @@ export const ISSUES_URL = `${REPO_URL}/issues`;
+@@ -5,6 +5,7 @@ export const REPO_URL = `https://github.com/${REPO}`;
+ export const ISSUES_URL = `${REPO_URL}/issues`;
  export const NEW_ISSUE_URL = `${ISSUES_URL}/new`;
  export const RELEASES_URL = `${REPO_URL}/releases`;
-+export const MODIFIED_SOURCE = 'https://github.com/Foddix/Spooler-V2-Patches/tree/v0.2.0-review.1';
++export const MODIFIED_SOURCE = 'https://github.com/Foddix/Spooler-V2-Patches/tree/review/spooler-state-ledger';
  
  // An install still on the old Docker image (the image does not move with the repository): what to change.
+ // Only an image name is taken from the server, never markup or a link.
 diff --git a/web/src/lib/spooler/stats.ts b/web/src/lib/spooler/stats.ts
 index 9f9e591..827ebe1 100644
 --- a/web/src/lib/spooler/stats.ts
 +++ b/web/src/lib/spooler/stats.ts
-@@ -3,4 +3,5 @@
+@@ -2,6 +2,7 @@
+ // print list, and the words and numbers it shows. The totals and the chart's
  // series come from /api/stats (stats.py); this only draws them.
  import { categoryLabel, initiatorLabel } from './view';
 +import type { AccountingOwner } from './types';
  
  export type EndState = 'complete' | 'cancelled' | 'error';
-@@ -20,4 +21,5 @@ export type HistoryEntry = {
+ 
+@@ -19,6 +20,7 @@ export type HistoryEntry = {
+ 	project?: string;
  	note?: string;
  	owner?: string;
 +	accounting_owner?: AccountingOwner | null;
  	verdict?: 'ok' | 'failed' | string | null;
  	end_state?: EndState | string | null;
+ 	completed?: boolean;
 diff --git a/web/src/lib/spooler/types.ts b/web/src/lib/spooler/types.ts
 index 2b7facd..caef790 100644
 --- a/web/src/lib/spooler/types.ts
 +++ b/web/src/lib/spooler/types.ts
-@@ -24,8 +24,13 @@ export type CanvasTray = {
+@@ -23,10 +23,15 @@ export type CanvasTray = {
+ 	color: string | null;
  };
  
 +export type AccountingOwner = 'spooler' | 'external';
@@ -1723,11 +3611,13 @@ index 2b7facd..caef790 100644
 +	moonraker_port?: number | null;
  	connected: boolean;
  	// Why the printer is unreachable (printers/base.py) and when the outage began.
+ 	offline_reason?: string | null;
 diff --git a/web/src/lib/spooler/view.test.ts b/web/src/lib/spooler/view.test.ts
 index 779546d..9973fa2 100644
 --- a/web/src/lib/spooler/view.test.ts
 +++ b/web/src/lib/spooler/view.test.ts
-@@ -115,4 +115,11 @@ describe('model and camera', () => {
+@@ -114,6 +114,13 @@ describe('model and camera', () => {
+ 		expect(model(printer({ attrs: {}, firmware_version: null }))).toBe('CC2');
  	});
  
 +	it('hides unknown firmware placeholders and trims real versions', () => {
@@ -1739,11 +3629,13 @@ index 779546d..9973fa2 100644
 +
  	it('goes through Spooler for the camera, only while it can work', () => {
  		expect(cameraSrc(printer({ id: 'a b' }))).toBe('/api/camera/a%20b');
+ 		expect(cameraSrc(printer({ connected: false }))).toBeNull();
 diff --git a/web/src/lib/spooler/view.ts b/web/src/lib/spooler/view.ts
 index b92a4d7..2de1f6d 100644
 --- a/web/src/lib/spooler/view.ts
 +++ b/web/src/lib/spooler/view.ts
-@@ -174,7 +174,13 @@ export function faultText(f: Omit<Reason, 'kind' | 'initiated_by'>): string {
+@@ -173,9 +173,15 @@ export function faultText(f: Omit<Reason, 'kind' | 'initiated_by'>): string {
+ 	return f.message || REASON_CATEGORY[f.category ?? 'unknown'] || REASON_CATEGORY.unknown;
  }
  
 +export function knownFirmware(value: unknown): string | null {
@@ -1758,11 +3650,13 @@ index b92a4d7..2de1f6d 100644
 +	return version ? `${name} · fw ${version}` : name;
  }
  
+ export function cameraSrc(p: Printer): string | null {
 diff --git a/web/src/routes/settings/printers/+page.svelte b/web/src/routes/settings/printers/+page.svelte
 index 793f955..76c549c 100644
 --- a/web/src/routes/settings/printers/+page.svelte
 +++ b/web/src/routes/settings/printers/+page.svelte
-@@ -12,4 +12,7 @@
+@@ -11,6 +11,9 @@
+ 	import { Plus, Search, Pencil } from '@lucide/svelte';
  	import SettingsHeader from '#lib/spooler/SettingsHeader.svelte';
  	import AddPrinterDialog from '#lib/spooler/AddPrinterDialog.svelte';
 +	import PrinterOptions from '#lib/spooler/PrinterOptions.svelte';
@@ -1770,7 +3664,9 @@ index 793f955..76c549c 100644
 +	import type { AccountingOwner, Printer } from '#lib/spooler/types.js';
  	import { live } from '#lib/spooler/live.svelte.js';
  	import { ask } from '#lib/spooler/confirm.svelte.js';
-@@ -24,18 +27,25 @@
+ 
+@@ -23,37 +26,54 @@
+ 	const printers = $derived(Object.values(live.printers).sort((a, b) => a.name.localeCompare(b.name)));
  	const canManage = $derived(live.perms.includes('printers.manage'));
  
 -	let editId = $state<string | null>(null);
@@ -1802,7 +3698,8 @@ index 793f955..76c549c 100644
 +	}
  	const needsKey = $derived(!!p && p.printer_type !== 'cc1');
  	// Automatic light applies to the printers that have a light Spooler can switch.
-@@ -44,9 +54,19 @@
+ 	const lightOption = $derived(!!p && ['cc1', 'cc2'].includes(p.printer_type));
+ 
  	function save(e: SubmitEvent) {
  		e.preventDefault();
 -		if (!p) return;
@@ -1825,14 +3722,16 @@ index 793f955..76c549c 100644
 +		closeEditor();
  	}
  	async function remove() {
-@@ -54,5 +74,5 @@
+ 		if (!p) return;
  		if (!(await ask({ title: `Remove ${p.name}?`, description: 'Its buttons on the card go with it.', action: 'Remove', destructive: true }))) return;
  		live.send({ action: 'remove_printer', printer_id: p.id });
 -		editId = null;
 +		closeEditor();
  	}
  </script>
-@@ -75,7 +95,13 @@
+ 
+@@ -74,22 +94,31 @@
+ 			<span class="size-2 shrink-0 rounded-full {x.connected ? 'bg-info' : 'bg-muted-foreground'}"></span>
  			<div class="min-w-0 flex-1">
  				<div class="text-sm font-medium">{x.name}</div>
 -				<div class="text-muted-foreground text-xs">{x.ip} · {x.printer_type.toUpperCase()}</div>
@@ -1848,7 +3747,8 @@ index 793f955..76c549c 100644
 +			{#if canManage}<Button size="sm" variant="secondary" onclick={() => edit(x)}><Pencil />Edit</Button>{/if}
  		</div>
  	{:else}
-@@ -84,6 +110,6 @@
+ 		<p class="text-muted-foreground px-4 py-6 text-sm">No printers added yet.</p>
+ 	{/each}
  </Card.Root>
  
 -<Dialog.Root open={!!p} onOpenChange={(o) => !o && (editId = null)}>
@@ -1857,7 +3757,7 @@ index 793f955..76c549c 100644
 +	<Dialog.Content class="max-h-[90dvh] grid-cols-1 overflow-y-auto sm:max-w-md">
  		<Dialog.Header><Dialog.Title>Edit printer</Dialog.Title></Dialog.Header>
  		<form class="space-y-3" onsubmit={save}>
-@@ -91,4 +117,7 @@
+ 			<div class="space-y-1.5"><Label for="ep-name">Name</Label><Input id="ep-name" bind:value={name} /></div>
  			<div class="space-y-1.5"><Label for="ep-ip">IP address</Label><Input id="ep-ip" bind:value={ip} /></div>
  			<div class="space-y-1.5"><Label>Printer type</Label><p class="text-muted-foreground text-sm">{p ? (TYPE_LABEL[p.printer_type] ?? p.printer_type) : ''}</p></div>
 +			{#if p}
@@ -1865,11 +3765,13 @@ index 793f955..76c549c 100644
 +			{/if}
  			{#if needsKey && p}
  				<div class="space-y-1.5">
+ 					<Label for="ep-code">{p.printer_type === 'cc2' ? 'MQTT password' : 'API key'}</Label>
 diff --git a/web/src/routes/stats/print/+page.svelte b/web/src/routes/stats/print/+page.svelte
 index a6fdd11..f260044 100644
 --- a/web/src/routes/stats/print/+page.svelte
 +++ b/web/src/routes/stats/print/+page.svelte
-@@ -69,4 +69,9 @@
+@@ -68,6 +68,11 @@
+ 			['Print time', duration(e.print_time_s)],
  			['Filament', `${num((e.filament_mm || 0) / 1000, 2)} m · ${num(e.filament_g, 1)} g`]
  		];
 +		if (e.accounting_owner === 'external') {
@@ -1879,11 +3781,13 @@ index a6fdd11..f260044 100644
 +		}
  		const layers = layerText(e);
  		if (layers) f.push(['Layers', layers.replace('/', ' / ')]);
+ 		if (e.owner) f.push(['Started by', e.owner]);
 diff --git a/ws_handler.py b/ws_handler.py
 index 09167d7..3533920 100644
 --- a/ws_handler.py
 +++ b/ws_handler.py
-@@ -4,4 +4,8 @@ Browser WebSocket handler: connection management and action dispatch.
+@@ -3,6 +3,10 @@ Browser WebSocket handler: connection management and action dispatch.
+ """
  
  import asyncio
 +import copy
@@ -1892,13 +3796,17 @@ index 09167d7..3533920 100644
 +from printaccount import load_active
  import ipaddress
  import json
-@@ -67,4 +71,5 @@ from discovery import discover_cc2_printers, discover_printers
+ import logging
+@@ -66,6 +70,7 @@ DEFAULT_ACTION_PERMISSION = "printer.control"
+ from discovery import discover_cc2_printers, discover_printers
  from persistence import save_printers
  from printers import PRINTER_TYPES, make_printer
 +from printer_options import configure, endpoint
  from tray_links import set_tray_link
  
-@@ -379,24 +384,98 @@ async def _handle_button_action(ws, action, msg, printer_id, loop) -> None:
+ log = logging.getLogger(__name__)
+@@ -378,26 +383,100 @@ async def _handle_button_action(ws, action, msg, printer_id, loop) -> None:
+                                            "state": res["state"]})
  
  
 -async def handle_browser_message(ws, raw: str) -> None:
@@ -2013,7 +3921,9 @@ index 09167d7..3533920 100644
 +        await ws.send(json.dumps({"type": "info", "message": "Printer added"}))
          return
  
-@@ -411,16 +490,19 @@ async def handle_browser_message(ws, raw: str) -> None:
+     if action == "discover":
+@@ -410,18 +489,21 @@ async def handle_browser_message(ws, raw: str) -> None:
+             loop.run_in_executor(None, discover_cc2_printers, known_ips),
          )
  
 -        new_count = 0
@@ -2039,7 +3949,9 @@ index 09167d7..3533920 100644
 -            await loop.run_in_executor(None, save_printers, state.printers)
  
          total = len(cc1_found) + len(cc2_ips)
-@@ -430,71 +512,39 @@ async def handle_browser_message(ws, raw: str) -> None:
+         await ws.send(json.dumps({"type": "info", "message": f"Found {total} device(s)"}))
+@@ -429,73 +511,41 @@ async def handle_browser_message(ws, raw: str) -> None:
+             await ws.send(json.dumps({"type": "cc2_discovered", "ips": cc2_ips}))
          return
  
 -    if action == "add_printer":
@@ -2142,3 +4054,4 @@ index 09167d7..3533920 100644
 +                await ws.send(json.dumps({"type": "error", "message": "Cannot read or save printer settings"}))
          return
  
+     if action == "link_tray":

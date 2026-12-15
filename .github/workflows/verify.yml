@@ -1,7 +1,7 @@
-name: Private patch verification
+name: Patch verification
 on:
   push:
-    branches: [main]
+    branches: [main, 'review/spooler-state-ledger']
     paths-ignore: ['**.md']
   workflow_dispatch:
 permissions:

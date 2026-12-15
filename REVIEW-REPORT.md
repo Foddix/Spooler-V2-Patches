@@ -1,5 +1,120 @@
 # Spooler V2 Patches review report
 
+2026-12-16 · **Corrective candidate for independent review. Offline tests only.**
+
+## Corrective branch `review/spooler-state-ledger`
+
+Start from [the reviewed baseline](https://github.com/Foddix/Spooler-V2-Patches/commit/87b79d978978214fde5a348cd2d02f240c5dee6b).
+This branch replaces the original patch with **one complete diff** for
+[the pinned upstream revision](https://github.com/spooler-v2/spooler-v2/commit/6d68565a2a367c856c5a065a0552f91b8c1abe17).
+Use the [assembly and reversal instructions](README.md) on a fresh checkout.
+Review [state and migration rules](docs/TECHNICAL.md) and
+[related projects](docs/RELATED-PROJECTS.md) before evaluating the changes.
+
+| Integrity check | Value |
+| --- | --- |
+| Original upstream Git tree | `4f732b7877426e07ef3d318eb824ca02e1d677ab` |
+| Tree after the original review patch | `6cd640bb2eb6ad2eb30ac9002cffe4fe4a1a1b2b` |
+| Corrected Git tree | `cb25883caf704bf5bc7bcb180ddc667ba4b14d30` |
+| SHA-256 of `patches/spooler.patch` | `4ea1e83be95534d735f048c9af8fff943fd397134a77d505aba905842657dedf` |
+| Unmodified AGPL-3.0 license blob | `0ad25db4bd1d86c452db3f9602ccdbe172438f52` |
+
+### Integration and failure analysis
+
+All 11 correction package files matched the supplied ZIP. The published
+wrapper staged the original patch on a detached disposable checkout.
+Before applying the two transforms, the ten state tests reproduced **15
+failed assertions or subtests** using the real persistence module.
+Both transforms applied before any further staging. The ten state tests
+and thirteen ledger validation tests then passed. The standalone adapter
+remains outside the source tree.
+
+- Active state now rejects incomplete records, duplicate keys and print
+  identities, inconsistent shares and invalid numbers. Versioned closing
+  state freezes the final usage and spool selection before history is
+  written. An older active record that already appears in history or the
+  ledger blocks automatic recovery if it lacks the closing decision.
+- Non-string firmware input is treated as unknown. The previous known
+  value survives an invalid sample.
+- The ledger validates state on read and before replacement. The sender
+  rechecks eligibility under the lock. A lost receipt, an interrupted
+  claim or an unrecognized delivery result requires manual reconciliation.
+  Repairing storage lets the sender resume only eligible work.
+- Ledger HTTP errors return a generic 503. Counts and actions respect
+  printer visibility. Browser notifications omit global counts. The
+  outage view clears stale actions until a successful read.
+- A migration test double initially rejected the new strict-read keyword.
+  It now asserts both strict loading and lock ownership. The original
+  no-duplicate-history assertion remains, with new checks for preserved
+  state and blocked recovery. Two browser attempts exposed a service
+  worker bypassing interception. Only the simulated outage test blocks
+  the worker so the mock can control HTTP responses.
+- After the tests, `git diff --cached --binary` produced a 47-file patch.
+  A second clean clone passed check, apply, reverse, clean status and
+  reapplication. Its staged diff matched the reviewed patch byte for byte.
+
+### Corrective test results
+
+Runs overlap. The earlier baseline counts below are historical.
+
+| Suite | Result |
+| --- | --- |
+| Package validator and standalone adapter, isolated | 13 + 5 passed |
+| Full pytest with real upstream persistence, loopback only | 1,989 passed, 0 failed, 0 skipped in 222.36 s |
+| Focused state, validation, recovery and HTTP tests on the rebuilt tree | 63 passed, 0 failed |
+| Wrapper integrity and Git round trip | 7 passed |
+| Ruff and mypy | Passed, 64 source files checked by mypy |
+| Svelte check, Vitest and production frontend build | 0 errors, 0 warnings, 155 tests passed in 13 files, build passed |
+| Playwright with mock Spooler and loopback only | 7 passed, including outage, reload and failed retry |
+| Docker with upstream Dockerfile and no network at runtime | Passed health, version, helper, websockets and frontend checks |
+
+Two pytest warnings concerned MQTT client cleanup. There were also
+pending MQTT tasks at teardown. These remain unresolved. No raw logs,
+credentials, private state or test artifacts are part of the patch.
+
+The [reproduction commands](#reproduction) apply to the corrected source.
+The workstation used Python 3.12.3, Node 22.22.0, npm 10.9.4 and
+checksum-verified Buildx 0.30.1. Use a fresh data directory per run.
+To reproduce the separate package checks, run the following in the
+original correction directory with its synthetic fixtures.
+
+```sh
+python -B -m unittest -v test_ledger_validation_review test_ledger_adapter
+```
+
+### Findings that still require independent review
+
+- **SPL-002, SPL-003 and SPL-008** have tested correction candidates for
+  state validation, migration, shares and firmware input. Fully populated
+  ownerless legacy state remains ambiguous. Reconcile it before migration.
+- **SPL-004 remains open.** The closing snapshot preserves deduction
+  decisions. History, maintenance counters, active state and inventory are
+  separate writes. A crash can still interrupt maintenance accounting.
+  Portable backup excludes active state. A consistent stopped-service
+  backup and reconciliation are required. The parallel
+  [journal candidate](https://github.com/Foddix/Spooler-V2-Patches/commit/0a87a4292527af2f16094e3ef2bc54429a43df0f)
+  has a [separate CI run](https://github.com/Foddix/Spooler-V2-Patches/actions/runs/49475238514).
+  Compare the two recovery designs independently. Never stack these diffs.
+- **SPL-006 remains open.** Corruption, invalid transitions, conflicting
+  actions, repair and simulated lost receipts are covered. A missing file
+  can look like new state. Retention, stale backups, power loss, multiple
+  writers and real remote delivery remain unqualified. An unassigned row
+  can resolve against a later spool location. Require receipt evidence
+  before manually retrying an uncertain deduction.
+- **SPL-001, SPL-005, SPL-007, SPL-009 and SPL-010 remain open.**
+  The supplied status lists these identifiers without their full findings
+  or acceptance criteria. Match them to the independent review before
+  closing any of them. No end-to-end handover, hardware qualification,
+  physical inventory, production restore or deployment was attempted.
+
+The source and notices retain upstream AGPL-3.0. The footer links to this
+corrective branch. Preserve the exact build commit and complete matching
+source before any network service is offered. The supplied metadata script
+configured the description and 18 Topics separately. No tag, release,
+upstream PR or production configuration is part of this correction.
+
+## Historical review of the experimental tag
+
 2026-12-15 · **Offline review passed. Production use remains unvalidated.**
 
 The maintainer subsequently authorized public access to the existing repository,
@@ -94,7 +209,7 @@ completed successfully on the code commit. It verified patch guards and
 reversal, backend, frontend and container. No workflow artifacts were uploaded.
 The browser and C tests below ran locally.
 
-## Executed tests
+## Executed tests for the original review
 
 These runs overlap. Counts are separate, never a sum of independent features.
 
