@@ -262,3 +262,13 @@ CI is not yet verified. No production, device or remote accounting tests were
 performed. Queue events, light/snapshot choreography, backup/restore coordination,
 power-loss durability, unknown-spool coalescing and cross-service writer guarantees
 remain outside this candidate's demonstrated scope.
+
+## Backup consistency follow-up
+
+Journal-only run 49443216131 reported 1950 passed and one failed test: the new
+state file had no backup inclusion/exclusion policy. This patch explicitly
+excludes the local in-flight journal and serializes portable backup/restore
+against journal preparation and replay, refusing pending or damaged journals.
+Three regression tests cover pending, corrupt and settled states. It does not
+make the existing network ledger sender or every other storage writer part of
+a global backup transaction. The new CI run must qualify this change.

@@ -1,0 +1,744 @@
+diff --git a/backup.py b/backup.py
+--- a/backup.py
++++ b/backup.py
+@@ -1,425 +1,433 @@
+ """
+ Backup and restore: zip up what Spooler keeps in DATA_DIR, validate and
+ restore from a previously-created zip.
+ 
+ Three lists decide what goes in, and tests/test_backup.py checks that every
+ file the code writes in DATA_DIR is on one of them:
+ 
+ - BACKUP_FILES: always in a backup (settings, history, users, the queue's
+   job list ...). Small JSON files.
+ - OPTIONAL_FILES: only when asked for (include_files): the queue's g-code
+   files and previews, the files sent with print requests, the pictures of
+   finished prints. They can be large.
+ - BACKUP_EXCLUDED: written in DATA_DIR on purpose without being backed up,
+   each with the reason.
+ 
+ Only names that match these lists are ever read from or written into
+ DATA_DIR -- this is also what makes restore safe against zip-slip: a zip
+ member's own path is only used after it has matched an exact name or one of
+ the strict patterns below (fixed folder, hex id, plain file name).
+ """
+ 
+ import hashlib
+ import json
+ import logging
+ import os
+ import re
+ import tempfile
+ from typing import Any
+ import threading
+ import time
+ import zipfile
+ from pathlib import Path
+ 
+ import config
+ from features import is_enabled
+ from persistence import DATA_DIR, _atomic_write, current_version
+ 
+ log = logging.getLogger(__name__)
+ 
+ BACKUP_DIR = DATA_DIR / "backups"
+ 
+ # Every file backup.py will ever read from or write into DATA_DIR. Files that
+ # don't exist (e.g. vapid_keys.json when pywebpush isn't installed) are
+ # silently skipped when creating a backup, and silently left untouched on
+ # restore if the backup doesn't contain them either.
+ BACKUP_FILES = [
+     "printers.json",
+     "history.json",
+     "tray_map.json",
+     "notification_settings.json",
+     "push_subscriptions.json",
+     "notification_prefs.json",
+     "notification_channels.json",
+     "vapid_keys.json",
+     "auth.json",
+     "api_tokens.json",
+     "spoolman_ledger.json",
+     "service_log.json",
+     "users.json",                 # users and roles
+     "features.json",              # which features are on
+     "integrations.json",          # MQTT, Spoolman address, backup interval ... (config.py)
+     "buttons.json",               # webhook buttons
+     "control_log.json",           # advanced-control command log
+     "firmware_seen.json",         # firmware versions seen per printer
+     "gcode_meta.json",            # what the slicer wrote in files sent from Spooler (filament estimates)
+     "queue/queue.json",           # the print queue: jobs, projects, notes, priorities, due dates, references
+     "requests/requests.json",     # print requests
+ ]
+ 
+ # Large content, only in a backup made with include_files: (pattern, what it is).
+ # Each pattern pins the folder, the id and a plain file name, so a member name
+ # from a zip can be turned into a path only once it has matched one.
+ OPTIONAL_FILES = [
+     (re.compile(r"queue/[0-9a-f]{32}\.gcode"), "the queue's g-code files"),
+     (re.compile(r"queue/[0-9a-f]{32}\.thumb\.(?:png|jpg)"), "the queue's preview pictures"),
+     (re.compile(r"requests/[0-9a-f]{32}/[\w.\- ()]{1,120}"), "files sent with print requests"),
+     (re.compile(r"snapshots/[0-9a-f]{32}\.jpg"), "pictures of finished prints"),
+ ]
+ 
+ # Written in DATA_DIR on purpose without being backed up. A name ending in /
+ # is a folder; * matches any part of a name.
+ BACKUP_EXCLUDED = {
+     "raw/": "debug captures: purely diagnostic, can hold serials and access codes",
+     "cert.pem": "TLS certificate, made again automatically when missing",
+     "key.pem": "TLS key, made again automatically when missing",
+     "backups/": "the backups themselves",
+     "uploads/": "files on their way to a printer or the queue",
+     "active_prints.json": "running total of a print in progress; restored onto another print it would be wrong",
++    "finalizing_prints.json": "local in-flight transaction; portable backups require a settled journal",
+     "update_check.json": "cache of the newest release seen",
+     ".last_version": "marker for the backup taken before an upgrade",
+     ".last_daily_backup": "marker for the daily backup",
+     "cc2_serial_*.txt": "a CC2's serial number, asked from the printer again when missing",
+ }
+ 
+ 
+ def _optional_match(name: str) -> bool:
+     if not isinstance(name, str) or "\\" in name or "/." in name or name.startswith(("/", ".")):
+         return False
+     return any(p.fullmatch(name) for p, _ in OPTIONAL_FILES)
+ 
+ 
+ def _optional_present() -> list:
+     """The optional files there are now, as names relative to DATA_DIR."""
+     found = []
+     for folder in ("queue", "requests", "snapshots"):
+         base = DATA_DIR / folder
+         if not base.is_dir():
+             continue
+         for path in sorted(base.rglob("*")):
+             if path.is_file():
+                 name = path.relative_to(DATA_DIR).as_posix()
+                 if _optional_match(name):
+                     found.append(name)
+     return found
+ 
+ 
+ def _known(name) -> bool:
+     return name in BACKUP_FILES or _optional_match(name)
+ 
+ # Fields inside specific files to redact when a backup is created without
+ # secrets. Printer access codes are the only credential-shaped data in the
+ # files above today (auth.json/vapid_keys.json are this instance's own
+ # identity, not third-party integration credentials, so they're always
+ # included in full -- see the module docstring in the project's roadmap notes
+ # for the reasoning).
+ _SECRET_FIELDS = {"printers.json": ("access_code",)}
+ 
+ MANIFEST_NAME = "manifest.json"
+ 
+ _backup_lock = threading.Lock()
+ 
+ 
+ def _sha256(data: bytes) -> str:
+     return hashlib.sha256(data).hexdigest()
+ 
+ 
+ def _redact(filename: str, raw: bytes) -> bytes:
+     fields = _SECRET_FIELDS.get(filename)
+     if not fields:
+         return raw
+     try:
+         data = json.loads(raw)
+     except Exception:
+         return raw
+     if isinstance(data, list):
+         for entry in data:
+             if isinstance(entry, dict):
+                 for f in fields:
+                     if f in entry:
+                         entry[f] = ""
+     return json.dumps(data, indent=2).encode()
+ 
+ 
+ def create_backup_zip(dest_path: Path, include_secrets: bool = False, include_files: bool = False) -> dict:
++    from finalization import settled_storage
++    with settled_storage():
++        return _create_backup_zip(dest_path, include_secrets, include_files)
++
++
++def _create_backup_zip(dest_path: Path, include_secrets: bool = False, include_files: bool = False) -> dict:
+     """Write a backup zip to dest_path. Returns the manifest dict written.
+ 
+     Streamed to disk via a temp file and zipfile's own chunked I/O rather
+     than building the archive in memory, as include_files can add large
+     files (g-code, pictures). Those are written from disk as they are.
+     """
+     manifest: dict[str, Any] = {
+         "spooler_version": current_version(),
+         "created_at":      time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+         "includes_secrets": include_secrets,
+         "includes_files": include_files,
+         "files": [],
+     }
+     tmp_fd, tmp_name = tempfile.mkstemp(dir=dest_path.parent, prefix=".backup.", suffix=".zip.tmp")
+     os.close(tmp_fd)
+     try:
+         with zipfile.ZipFile(tmp_name, "w", zipfile.ZIP_DEFLATED) as zf:
+             for name in BACKUP_FILES:
+                 path = DATA_DIR / name
+                 if not path.exists():
+                     continue
+                 raw = path.read_bytes()
+                 if not include_secrets:
+                     raw = _redact(name, raw)
+                 zf.writestr(name, raw)
+                 manifest["files"].append({"name": name, "sha256": _sha256(raw)})
+             if include_files:
+                 for name in _optional_present():
+                     path = DATA_DIR / name
+                     h = hashlib.sha256()
+                     with open(path, "rb") as src, zf.open(name, "w", force_zip64=True) as dst:
+                         for chunk in iter(lambda: src.read(1 << 20), b""):
+                             h.update(chunk)
+                             dst.write(chunk)
+                     manifest["files"].append({"name": name, "sha256": h.hexdigest()})
+             zf.writestr(MANIFEST_NAME, json.dumps(manifest, indent=2))
+         os.replace(tmp_name, dest_path)
+     except Exception:
+         try:
+             os.unlink(tmp_name)
+         except OSError:
+             pass
+         raise
+     return manifest
+ 
+ 
+ class RestoreError(Exception):
+     pass
+ 
+ 
+ def _parse_version(v: str) -> tuple:
+     """"2.3.0-beta" parses as (2, 3, 0); a pre-release suffix is ignored."""
+     try:
+         return tuple(int(p) for p in v.split("-")[0].split("."))
+     except Exception:
+         return (0,)
+ 
+ 
+ def validate_backup_zip(zip_path: Path) -> dict:
+     """Validate a backup zip without writing anything. Returns the manifest
+     dict on success, raises RestoreError with a human-readable reason otherwise.
+     """
+     try:
+         zf = zipfile.ZipFile(zip_path, "r")
+     except zipfile.BadZipFile:
+         raise RestoreError("Not a valid zip file.")
+ 
+     with zf:
+         names = set(zf.namelist())
+         if MANIFEST_NAME not in names:
+             raise RestoreError("Missing manifest.json -- not a Spooler backup.")
+         try:
+             manifest = json.loads(zf.read(MANIFEST_NAME))
+         except Exception:
+             raise RestoreError("manifest.json is not valid JSON.")
+ 
+         backup_version = manifest.get("spooler_version", "")
+         if _parse_version(backup_version) > _parse_version(current_version()):
+             raise RestoreError(
+                 f"This backup is from a newer Spooler version ({backup_version}) "
+                 f"than is currently running ({current_version()}). Update Spooler first."
+             )
+ 
+         declared = manifest.get("files")
+         if not isinstance(declared, list):
+             raise RestoreError("manifest.json is missing its file list.")
+ 
+         # Allowlist in both directions: every declared file must be one we
+         # recognise, and every actual zip member (besides the manifest
+         # itself) must have been declared -- an unexpected extra member is
+         # treated as suspicious rather than silently ignored. Zip member
+         # names are never used as filesystem paths; only as lookup keys
+         # against BACKUP_FILES, so directory-traversal names (e.g.
+         # "../../etc/cron.d/x") can't escape DATA_DIR regardless.
+         declared_names = set()
+         for entry in declared:
+             name = entry.get("name") if isinstance(entry, dict) else None
+             if not _known(name):
+                 raise RestoreError(f"Unrecognised file in backup: {name!r}")
+             declared_names.add(name)
+ 
+         extra = names - declared_names - {MANIFEST_NAME}
+         if extra:
+             raise RestoreError(f"Unexpected extra content in backup: {sorted(extra)}")
+ 
+         for entry in declared:
+             name = entry["name"]
+             if name not in names:
+                 raise RestoreError(f"Backup is missing declared file: {name}")
+             h = hashlib.sha256()
+             with zf.open(name) as member:
+                 for chunk in iter(lambda: member.read(1 << 20), b""):
+                     h.update(chunk)
+             if h.hexdigest() != entry.get("sha256"):
+                 raise RestoreError(f"Checksum mismatch for {name} -- backup may be corrupt.")
+ 
+     return manifest
+ 
+ 
+ def restore_from_zip(zip_path: Path) -> dict:
+     """Validate, then restore. Takes its own automatic backup of the current
+     state first, so a restore is itself reversible. Returns the manifest of
+     the restored backup.
+     """
+     manifest = validate_backup_zip(zip_path)
+ 
+-    with _backup_lock:
++    from finalization import settled_storage
++    with _backup_lock, settled_storage():
+         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+         pre_restore = BACKUP_DIR / f"pre-restore-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.zip"
+         try:
+             create_backup_zip(pre_restore, include_secrets=True)
+         except Exception as e:
+             log.warning(f"[Backup] Could not snapshot current state before restore: {e}")
+ 
+         with zipfile.ZipFile(zip_path, "r") as zf:
+             for entry in manifest["files"]:
+                 name = entry["name"]
+                 dest = DATA_DIR / name            # name matched BACKUP_FILES or a strict pattern
+                 dest.parent.mkdir(parents=True, exist_ok=True)
+                 if name in BACKUP_FILES:
+                     # Every file here is this instance's own credentials/identity
+                     # (auth hash, printer access codes, VAPID private key, ...) --
+                     # restore must not leave any of them world-readable, same as
+                     # when they're first written outside of a restore.
+                     _atomic_write(dest, zf.read(name).decode("utf-8"), mode=0o600)
+                 else:
+                     tmp = dest.with_name(dest.name + ".restoring")
+                     with zf.open(name) as src, open(tmp, "wb") as out:
+                         for chunk in iter(lambda: src.read(1 << 20), b""):
+                             out.write(chunk)
+                     os.replace(tmp, dest)
+ 
+     return manifest
+ 
+ 
+ def list_auto_backups() -> list:
+     if not BACKUP_DIR.exists():
+         return []
+     out = []
+     for p in sorted(BACKUP_DIR.glob("*.zip"), reverse=True):
+         try:
+             st = p.stat()
+             out.append({"name": p.name, "size": st.st_size, "modified": st.st_mtime})
+         except OSError:
+             continue
+     return out
+ 
+ 
+ def cleanup_old_backups(keep: int) -> None:
+     # Sort by modification time, not filename -- different backup kinds have
+     # different filename prefixes ("daily-", "pre-upgrade-", "pre-restore-"),
+     # so sorting by name would group by kind instead of true chronological
+     # order and could delete a recent backup while keeping an older one.
+     files = sorted(BACKUP_DIR.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
+     for p in files[keep:]:
+         try:
+             p.unlink()
+         except OSError:
+             pass
+ 
+ 
+ def make_automatic_backup(prefix: str) -> Path | None:
+     """Create backups/<prefix>-<timestamp>.zip. Returns the path, or None on
+     failure (best-effort -- a backup failure must never block startup)."""
+     try:
+         with _backup_lock:
+             BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+             dest = BACKUP_DIR / f"{prefix}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.zip"
+             create_backup_zip(dest, include_secrets=True)
+             return dest
+     except Exception as e:
+         log.warning(f"[Backup] Automatic backup failed: {e}")
+         return None
+ 
+ 
+ # ── Automatic backup scheduling ──────────────────────────────────────────────
+ #
+ # Retention count has no settings-UI field yet, so it follows the same
+ # pattern as every other current env-var-only toggle in this project
+ # (AUTH_ENABLED, etc.). The interval IS user-configurable, via
+ # config.py's "backup.interval_days" (Settings -> Backup) -- 0 disables it.
+ AUTO_BACKUP_KEEP = int(os.getenv("SPOOLER_BACKUP_KEEP", "7"))
+ 
+ 
+ def backup_interval_seconds() -> int:
+     # Read live (not a module constant) so a change in Settings -> Backup
+     # takes effect on the next hourly check, no restart needed.
+     return config.get("backup.interval_days") * 24 * 3600
+ 
+ 
+ _VERSION_MARKER = DATA_DIR / ".last_version"
+ _DAILY_MARKER   = DATA_DIR / ".last_daily_backup"
+ 
+ 
+ def check_startup_backup() -> None:
+     """Back up before any migration runs, if the Spooler version differs from
+     the last recorded startup. Skipped on a brand-new install -- with no
+     prior version recorded there's nothing meaningful to protect yet.
+ 
+     Also skipped entirely while the "backup" feature is off -- deliberately
+     does NOT update _VERSION_MARKER in that case either, so turning the
+     feature back on later still catches the version change it missed instead
+     of silently treating it as already-seen.
+     """
+     if not is_enabled("backup"):
+         return
+     current = current_version()
+     try:
+         last = _VERSION_MARKER.read_text().strip()
+     except FileNotFoundError:
+         last = None
+     if last is not None and last != current:
+         log.info(f"[Backup] Version changed ({last} -> {current}) — backing up before any migration runs.")
+         if make_automatic_backup("pre-upgrade"):
+             cleanup_old_backups(AUTO_BACKUP_KEEP)
+     try:
+         _VERSION_MARKER.write_text(current)
+     except OSError:
+         pass
+ 
+ 
+ def maybe_daily_backup() -> None:
+     # Both checked every call (not just once) so toggling "backup" off, or
+     # changing the interval, in Settings takes effect immediately -- no
+     # restart needed.
+     interval_s = backup_interval_seconds()
+     if interval_s <= 0 or not is_enabled("backup"):
+         return
+     now = time.time()
+     try:
+         last = float(_DAILY_MARKER.read_text().strip())
+     except (FileNotFoundError, ValueError):
+         last = 0.0
+     if now - last < interval_s:
+         return
+     if make_automatic_backup("daily"):
+         cleanup_old_backups(AUTO_BACKUP_KEEP)
+     try:
+         _DAILY_MARKER.write_text(str(now))
+     except OSError:
+         pass
+ 
+ 
+ async def daily_backup_loop() -> None:
+     """Checks hourly so a long-running process doesn't need to sleep a full
+     24h to notice the window has passed; maybe_daily_backup() itself only
+     actually backs up once that long has elapsed since the last one."""
+     import asyncio
+     while True:
+         maybe_daily_backup()
+         await asyncio.sleep(3600)
+diff --git a/finalization.py b/finalization.py
+--- a/finalization.py
++++ b/finalization.py
+@@ -1,239 +1,253 @@
+ """Candidate local finalization journal.
+ 
+ One Spooler process owns the data directory. This is a replayable local
+ transaction, not a distributed transaction with Spoolman or CC2 Control.
+ No printer connection or network operation is initiated here.
+ """
++from contextlib import contextmanager
+ import json
+ import math
+ import threading
+ 
+ import ledger
+ import persistence
+ import printaccount
+ import service
+ from printer_options import accounting_owner
+ 
+ _VERSION = 1
+ _END = {0, 8, 9, 14}
+ _FIELDS = {"schema_version", "printer_id", "print_id", "owner", "entry", "rows",
+            "end_status", "location", "note", "phase"}
+ _lock = threading.Lock()
+-_replay_lock = threading.Lock()
++_replay_lock = threading.RLock()
+ 
+ 
+ def _file():
+     return persistence.DATA_DIR / "finalizing_prints.json"
+ 
+ 
+ def _pairs(pairs):
+     data = {}
+     for key, value in pairs:
+         if key in data:
+             raise ValueError("Duplicate finalization key")
+         data[key] = value
+     return data
+ 
+ 
+ def _constant(_value):
+     raise ValueError("Non-finite finalization number")
+ 
+ 
+ def _number(value):
+     if type(value) not in (int, float):
+         raise ValueError("Invalid finalization quantity")
+     try:
+         good = math.isfinite(value) and value >= 0
+     except OverflowError:
+         good = False
+     if not good:
+         raise ValueError("Invalid finalization quantity")
+ 
+ 
+ def _identity(value):
+     if not isinstance(value, str) or not value.strip():
+         raise ValueError("Invalid finalization identity")
+ 
+ 
+ def _validate(plan):
+     if not isinstance(plan, dict) or set(plan) != _FIELDS:
+         raise ValueError("Invalid finalization schema")
+     if type(plan["schema_version"]) is not int or plan["schema_version"] != _VERSION:
+         raise ValueError("Unsupported finalization schema")
+     for key in ("printer_id", "print_id"):
+         _identity(plan[key])
+     accounting_owner(plan["owner"])
+     if type(plan["end_status"]) is not int or plan["end_status"] not in _END:
+         raise ValueError("Invalid finalization terminal state")
+     if type(plan["phase"]) is not int or not 0 <= plan["phase"] <= 4:
+         raise ValueError("Invalid finalization phase")
+     if not isinstance(plan["location"], str) or (plan["note"] is not None and
+                                                 not isinstance(plan["note"], str)):
+         raise ValueError("Invalid finalization text")
+     entry = plan["entry"]
+     if entry is not None:
+         if (not isinstance(entry, dict) or entry.get("id") != plan["print_id"]
+                 or entry.get("printer_id") != plan["printer_id"]
+                 or entry.get("accounting_owner") != plan["owner"]):
+             raise ValueError("Finalization history identity mismatch")
+         if type(entry.get("print_time_s")) is not int or entry["print_time_s"] < 0:
+             raise ValueError("Invalid finalization duration")
+         for key in ("filament_mm", "filament_g"):
+             _number(entry.get(key))
+     rows = plan["rows"]
+     if not isinstance(rows, list) or (rows and (entry is None or plan["owner"] != "spooler")):
+         raise ValueError("Invalid finalization deductions")
+     seen: set[str] = set()
+     for row in rows:
+         if not isinstance(row, list) or len(row) != 5:
+             raise ValueError("Invalid finalization row")
+         spool, grams, mm, status, reason = row
+         if spool is not None and not (type(spool) is int and spool >= 0) and not (
+                 isinstance(spool, str) and spool.strip()):
+             raise ValueError("Invalid finalization spool")
+         _number(grams)
+         _number(mm)
+         if grams <= 0 or mm <= 0 or status not in ("pending", "discarded"):
+             raise ValueError("Invalid finalization deduction")
+         if reason is not None and not isinstance(reason, str):
+             raise ValueError("Invalid finalization reason")
+         eid = ledger.entry_id(plan["print_id"], spool)
+         if eid in seen:
+             raise ValueError("Duplicate finalization deduction")
+         seen.add(eid)
+     return plan
+ 
+ 
+ def _read() -> dict:
+     try:
+         data = json.loads(_file().read_text(), object_pairs_hook=_pairs, parse_constant=_constant)
+     except FileNotFoundError:
+         return {}
+     if not isinstance(data, dict):
+         raise ValueError("Invalid finalization journal")
+     for key, value in data.items():
+         _identity(key)
+         if _validate(value)["printer_id"] != key:
+             raise ValueError("Finalization printer identity mismatch")
+     return data
+ 
+ 
+ def _save(data):
+     persistence._atomic_write(_file(), json.dumps(data, allow_nan=False, indent=2), mode=0o600)
+ 
+ 
+ def load(printer_id: str) -> dict | None:
+     with _lock:
+         return _read().get(printer_id)
+ 
+ 
+ def pending_print_ids() -> set[str]:
+     with _lock:
+         return {p["print_id"] for p in _read().values()}
+ 
+ 
++@contextmanager
++def settled_storage():
++    """Exclude journal preparation/replay while a portable backup is processed.
++
++    This does not quiesce the separate network sender or all Spooler writers.
++    Use a stopped, reconciled instance for a consistent disaster-recovery copy.
++    """
++    with _replay_lock:
++        if pending_print_ids():
++            raise ValueError("Finish or reconcile pending print finalizations before backup or restore")
++        yield
++
++
+ def has_pending(printer_id: str) -> bool:
+     try:
+         return load(printer_id) is not None
+     except (OSError, ValueError):
+         return True
+ 
+ 
+ def prepare(printer_id, print_id, owner, entry, rows, end_status, location, note=None):
+     """Freeze amounts before history, maintenance or ledger writes.
+ 
+     A pending plan cannot be replaced by newly observed telemetry. A legacy
+     partial completion without a journal is ambiguous and requires reconciliation.
+     """
+     plan = _validate(json.loads(json.dumps({
+         "schema_version": _VERSION, "printer_id": printer_id, "print_id": print_id,
+         "owner": owner, "entry": entry, "rows": rows, "end_status": end_status,
+         "location": location, "note": note, "phase": 0,
+     }, allow_nan=False)))
+     # Do not acquire the history or ledger lock while holding _lock.
+     with _replay_lock:
+         existing = load(printer_id)
+         if existing is not None:
+             if {**existing, "phase": 0} != plan:
+                 raise ValueError("Another finalization is pending; preserve the frozen plan")
+             return existing
+         if any(row.get("id") == print_id for row in persistence.strict_history()):
+             raise ValueError("History already exists without a journal; reconcile the legacy job")
+         if any(row.get("history_id") == print_id for row in ledger.all_entries()):
+             raise ValueError("Ledger already exists without a journal; reconcile the legacy job")
+         with _lock:
+             data = _read()
+             if printer_id in data or any(p["print_id"] == print_id for p in data.values()):
+                 raise ValueError("Conflicting finalization identity")
+             data[printer_id] = plan
+             _save(data)
+         return plan
+ 
+ 
+ def _advance(plan, phase):
+     with _lock:
+         data = _read()
+         if data.get(plan["printer_id"]) != plan or phase != plan["phase"] + 1:
+             raise ValueError("Finalization changed unexpectedly")
+         updated = {**plan, "phase": phase}
+         data[plan["printer_id"]] = updated
+         _save(data)
+         return updated
+ 
+ 
+ def _remove(plan):
+     with _lock:
+         data = _read()
+         if data.get(plan["printer_id"]) != plan or plan["phase"] != 4:
+             raise ValueError("Finalization is not complete")
+         del data[plan["printer_id"]]
+         _save(data)
+ 
+ 
+ def _write_rows(plan):
+     for spool, grams, mm, status, reason in plan["rows"]:
+         eid = ledger.entry_id(plan["print_id"], spool)
+         ledger.add(plan["print_id"], plan["printer_id"], spool, grams, mm,
+                    status=status, reason=reason, location=plan["location"], note=plan["note"])
+         row = ledger.get(eid)
+         # A later inventory lookup may resolve a previously unknown spool.
+         if (row is None or row["history_id"] != plan["print_id"]
+                 or row["printer_id"] != plan["printer_id"]
+                 or row["grams"] != round(float(grams), 2)
+                 or row["mm"] != round(float(mm), 1)
+                 or (spool is not None and row["spool_id"] != spool)):
+             raise ValueError("Conflicting deduction; reconcile the ledger before continuing")
+ 
+ 
+ def resume(printer_id: str) -> dict | None:
+     """Replay completed effects idempotently if a checkpoint was interrupted.
+ 
+     A phase marker advances only after its effect succeeds. The existing
+     ledger sender owns remote delivery and uncertain acknowledgements.
+     """
+     with _replay_lock:
+         plan = load(printer_id)
+         if plan is None:
+             return None
+         active = printaccount.load_active(printer_id)
+         if active is not None and active.print_id != plan["print_id"]:
+             raise ValueError("Active print identity changed; finalization requires reconciliation")
+         entry = plan["entry"]
+         if plan["phase"] == 0:
+             if entry is not None:
+                 persistence.append_history_once(entry)
+             plan = _advance(plan, 1)
+         if plan["phase"] == 1:
+             if entry is not None:
+                 service.add_print_time_once(printer_id, entry["print_time_s"], plan["print_id"])
+             plan = _advance(plan, 2)
+         if plan["phase"] == 2:
+             _write_rows(plan)
+             plan = _advance(plan, 3)
+         if plan["phase"] == 3:
+             printaccount.clear_active(printer_id, expected_print_id=plan["print_id"])
+             plan = _advance(plan, 4)
+         _remove(plan)
+         if any(row[3] == "pending" for row in plan["rows"]):
+             ledger.kick()
+         return plan
+diff --git a/tests/test_finalization_backup.py b/tests/test_finalization_backup.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_finalization_backup.py
+@@ -0,0 +1,43 @@
++"""Portable backups cannot capture or overwrite partially finalized prints."""
++import json
++
++import pytest
++
++import backup
++import finalization
++import persistence
++
++
++def test_pending_journal_blocks_backup_and_restore():
++    path = persistence.DATA_DIR / "baseline.zip"
++    backup.create_backup_zip(path)
++    entry = {"id": "test-job", "printer_id": "fixture", "accounting_owner": "external",
++             "filament_mm": 1, "filament_g": 0.1, "print_time_s": 1}
++    finalization.prepare("fixture", "test-job", "external", entry, [], 9, "Fixture")
++    saved = finalization._file().read_bytes()
++    target = persistence.DATA_DIR / "blocked.zip"
++    with pytest.raises(ValueError, match="pending print"):
++        backup.create_backup_zip(target)
++    assert not target.exists()
++    with pytest.raises(ValueError, match="pending print"):
++        backup.restore_from_zip(path)
++    assert finalization._file().read_bytes() == saved
++    finalization.resume("fixture")
++    manifest = backup.create_backup_zip(target)
++    assert all(row["name"] != "finalizing_prints.json" for row in manifest["files"])
++
++
++def test_corrupt_journal_blocks_portable_backup():
++    finalization._file().write_text("{")
++    target = persistence.DATA_DIR / "blocked.zip"
++    with pytest.raises(ValueError):
++        backup.create_backup_zip(target)
++    assert not target.exists()
++    assert finalization._file().read_text() == "{"
++
++
++def test_empty_journal_is_excluded():
++    finalization._file().write_text(json.dumps({}))
++    path = persistence.DATA_DIR / "baseline.zip"
++    manifest = backup.create_backup_zip(path)
++    assert all(row["name"] != "finalizing_prints.json" for row in manifest["files"])

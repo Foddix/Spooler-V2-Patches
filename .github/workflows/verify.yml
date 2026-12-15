@@ -44,6 +44,10 @@ jobs:
         run: |
           git -C source apply --index --check --whitespace=error ../patches/finalization-integration.patch
           git -C source apply --index --whitespace=error ../patches/finalization-integration.patch
+      - name: Apply backup consistency candidate
+        run: |
+          git -C source apply --index --check --whitespace=error ../patches/finalization-backup.patch
+          git -C source apply --index --whitespace=error ../patches/finalization-backup.patch
       - name: Test the backend on synthetic records
         working-directory: source
         run: |

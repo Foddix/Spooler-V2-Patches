@@ -117,3 +117,9 @@ This branch is experimental and awaiting CI, not an installation recommendation.
 Queue notifications and device-side effects are not covered by the local journal;
 backup/restore, hardware, process-level storage durability, writer handover and
 unknown-spool attribution still need qualification.
+
+The integration branch additionally stages `patches/finalization-backup.patch` after the transition patch.
+Portable backup/restore refuses a pending or damaged local finalization journal.
+A settled journal is intentionally excluded from portable backups; for disaster
+recovery stop the service and reconcile all local and remote accounting first.
+This guard does not make live snapshots of every other writer transactional.

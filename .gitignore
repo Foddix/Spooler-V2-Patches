@@ -21,3 +21,4 @@
 !/patches/hardening-review.patch
 !/patches/finalization-review.patch
 !/patches/finalization-integration.patch
+!/patches/finalization-backup.patch
